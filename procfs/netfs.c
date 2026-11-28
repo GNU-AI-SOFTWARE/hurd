@@ -434,10 +434,12 @@ error_t netfs_attempt_link (struct iouser *user, struct node *dir,
 
 /* The user must define this function.  Attempt to create an anonymous
    file related to DIR (which is locked) for USER with MODE.  Set *NP
-   to the returned file upon success. No matter what, unlock DIR.  */
+   to the returned file upon success.  *NP should be locked on success;
+   no matter what, unlock DIR before returning.  */
 error_t netfs_attempt_mkfile (struct iouser *user, struct node *dir,
 			      mode_t mode, struct node **np)
 {
+  pthread_mutex_unlock (&dir->lock);
   return EROFS;
 }
 
@@ -448,6 +450,8 @@ error_t netfs_attempt_mkfile (struct iouser *user, struct node *dir,
 error_t netfs_attempt_create_file (struct iouser *user, struct node *dir,
 				   const char *name, mode_t mode, struct node **np)
 {
+  *np = NULL;
+  pthread_mutex_unlock (&dir->lock);
   return EROFS;
 }
 

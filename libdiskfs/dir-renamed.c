@@ -99,11 +99,23 @@ diskfs_rename_dir (struct node *fdp, struct node *fnp, const char *fromname,
   ds = buf;
   err = diskfs_lookup (tdp, toname, RENAME, &tnp, ds, tocred);
   assert_backtrace (err != EAGAIN);	/* <-> assert_backtrace (TONAME != "..") */
+  /* FNP is not locked yet: OUT must not unlock it.  */
   if (err && err != ENOENT)
-    goto out;
+    {
+      fnp = NULL;
+      goto out;
+    }
+  /* TDP was removed (see diskfs_direnter): fail before ".." changes.  */
+  if (tdp->dn_stat.st_nlink == 0)
+    {
+      err = ENOENT;
+      fnp = NULL;
+      goto out;
+    }
   if (tnp && excl)
     {
       err = EEXIST;
+      fnp = NULL;
       goto out;
     }
 
@@ -280,7 +292,9 @@ diskfs_rename_dir (struct node *fdp, struct node *fnp, const char *fromname,
   if (ds)
     diskfs_drop_dirstat (tdp, ds);
 
-  /* FINALIZE TRANSACTION */
-  diskfs_journal_end_transaction (txn, !err, diskfs_synchronous);
+  /* The handle is nested in diskfs_S_dir_rename's, whose end commits on
+     a synchronous mount: a commit here would wait for the outer handle
+     to drain.  */
+  diskfs_journal_stop_transaction (txn);
   return err;
 }

@@ -193,14 +193,21 @@ map_hypermetadata (void)
 error_t
 diskfs_set_hypermetadata (int wait, int clean)
 {
+  error_t err = 0;
+  int dirty;
+  diskfs_transaction_t *txn = diskfs_journal_start_transaction ();
+
+  /* SBLOCK and sblock_dirty change under global_lock: the allocators
+     set the flag in the same critical section as the field, but not
+     necessarily after it.  A copy made without the lock could take the
+     flag and miss the field, and the writer's own copy would then find
+     the flag clear.  */
+  pthread_spin_lock (&global_lock);
+
+  /* The needs_recovery flag is not handled here: see
+     ext2_set_needs_recovery and ext2_clear_needs_recovery.  */
   if (clean)
     {
-      /* Always clear recovery flag on clean unmount if journal is present */
-      if (ext2_journal && (sblock->s_feature_incompat & htole32(EXT3_FEATURE_INCOMPAT_RECOVER)))
-        {
-          sblock->s_feature_incompat &= htole32(~EXT3_FEATURE_INCOMPAT_RECOVER);
-          sblock_dirty = 1;
-        }
       /* Only set EXT2_VALID_FS if it was clean when we mounted it */
       if (ext2fs_clean && !(sblock->s_state & htole16 (EXT2_VALID_FS)))
         {
@@ -210,13 +217,6 @@ diskfs_set_hypermetadata (int wait, int clean)
     }
   else
     {
-      /* Always set recovery flag when dirtying if journal is present */
-      if (ext2_journal && !(sblock->s_feature_incompat & htole32(EXT3_FEATURE_INCOMPAT_RECOVER)))
-        {
-          sblock->s_feature_incompat |= htole32(EXT3_FEATURE_INCOMPAT_RECOVER);
-          sblock_dirty = 1;
-          wait = 1;
-        }
       /* Clear EXT2_VALID_FS */
       if (sblock->s_state & htole16 (EXT2_VALID_FS))
         {
@@ -225,34 +225,156 @@ diskfs_set_hypermetadata (int wait, int clean)
           wait = 1;
         }
     }
+  dirty = sblock_dirty;
+  pthread_spin_unlock (&global_lock);
 
-  if (sblock_dirty)
+  if (dirty)
     {
       if (diskfs_readonly)
-        return EROFS; /* impossible to write */
+        {
+          err = EROFS; /* impossible to write */
+          goto out;
+        }
 
+      /* The reservation can wait: take it before the lock.  */
+      block_t blk = boffs_block (bptr_offs (mapped_sblock));
+      journal_get_write_access (txn, blk);
+
+      pthread_spin_lock (&global_lock);
       /* Before writing, set the time of write */
       sblock->s_wtime = htole32 (diskfs_mtime->seconds);
       sblock_dirty = 0;
       memcpy (mapped_sblock, sblock, SBLOCK_SIZE);
+      pthread_spin_unlock (&global_lock);
+
       disk_cache_block_ref_ptr (mapped_sblock);
       record_global_poke (mapped_sblock);
     }
 
-  sync_global (wait);
-  if (wait)
+  if (!ext2_journal)
     {
-      error_t err = store_sync (store);
-      /* Ignore EOPNOTSUPP (legacy drivers), but warn on real I/O errors */
-      if (err && err != EOPNOTSUPP && err != D_INVALID_OPERATION)
-        ext2_warning ("device flush failed: %s", strerror (err));
+      sync_global (wait);
+      if (wait)
+	{
+	  error_t err = store_sync (store);
+	  /* Ignore EOPNOTSUPP (legacy drivers), but warn on real I/O errors */
+	  if (err && err != EOPNOTSUPP && err != D_INVALID_OPERATION)
+	    ext2_warning ("device flush failed: %s", strerror (err));
+	}
     }
-  return 0;
+  else if (wait)
+    diskfs_journal_set_sync (txn);
+
+out:
+  diskfs_journal_stop_transaction (txn);
+  return err;
+}
+
+/* Set (SET nonzero) or clear the needs_recovery flag in SBLOCK, in the
+   cached superblock, and in the superblock on disk, and flush.  Only the
+   flag is changed on disk, outside the journal: the rest of SBLOCK may
+   hold changes that are not committed yet, and diskfs_set_hypermetadata
+   cannot write while the filesystem is going read-only.  */
+static error_t
+write_needs_recovery_flag (int set)
+{
+  uint32_t flag = htole32 (EXT3_FEATURE_INCOMPAT_RECOVER);
+  struct ext2_super_block *disk_sblock = NULL;
+  size_t amount = 0;
+  error_t err;
+
+  /* Under global_lock, as diskfs_set_hypermetadata copies SBLOCK over
+     MAPPED_SBLOCK under it.  */
+  pthread_spin_lock (&global_lock);
+  if (set)
+    {
+      sblock->s_feature_incompat |= flag;
+      /* Later writes of the superblock's block come from this image.  */
+      mapped_sblock->s_feature_incompat |= flag;
+    }
+  else
+    {
+      sblock->s_feature_incompat &= ~flag;
+      mapped_sblock->s_feature_incompat &= ~flag;
+    }
+  pthread_spin_unlock (&global_lock);
+
+  err = store_read (store, SBLOCK_OFFS >> store->log2_block_size,
+		    SBLOCK_SIZE, (void **) &disk_sblock, &amount);
+  if (!err && amount != SBLOCK_SIZE)
+    err = EIO;
+  if (!err)
+    {
+      if (set)
+	disk_sblock->s_feature_incompat |= flag;
+      else
+	disk_sblock->s_feature_incompat &= ~flag;
+      err = store_write (store, SBLOCK_OFFS >> store->log2_block_size,
+			 disk_sblock, SBLOCK_SIZE, &amount);
+      if (!err && amount != SBLOCK_SIZE)
+	err = EIO;
+    }
+  if (disk_sblock)
+    munmap (disk_sblock, SBLOCK_SIZE);
+  if (!err)
+    {
+      err = store_sync (store);
+      if (err == EOPNOTSUPP || err == D_INVALID_OPERATION)
+	err = 0;
+    }
+  return err;
+}
+
+/* Set the needs_recovery flag on disk, outside the journal, and flush.
+   e2fsck replays the log only when the flag is set, and ext2fs does not
+   replay it itself, so the flag must be on disk before the journal
+   commits anything, and must not wait for the journal to write the
+   superblock home.  Called when the journal starts on a writable
+   filesystem, or when such a filesystem becomes writable, before any
+   transaction holds the superblock.  The flag stays set until the journal
+   is empty on disk; see ext2_clear_needs_recovery.  */
+void
+ext2_set_needs_recovery (void)
+{
+  error_t err;
+
+  if (sblock->s_feature_incompat & htole32 (EXT3_FEATURE_INCOMPAT_RECOVER))
+    return;
+
+  err = write_needs_recovery_flag (1);
+  if (err)
+    ext2_warning ("cannot set the needs_recovery flag on disk: %s; "
+		  "after a crash, run e2fsck to replay the journal",
+		  strerror (err));
+}
+
+/* Clear the needs_recovery flag on disk.  Called once the journal is
+   stopped and empty on disk.  */
+void
+ext2_clear_needs_recovery (void)
+{
+  error_t err;
+
+  assert_backtrace (!ext2_journal);
+
+  if (!(sblock->s_feature_incompat & htole32 (EXT3_FEATURE_INCOMPAT_RECOVER)))
+    return;
+
+  err = write_needs_recovery_flag (0);
+  if (err)
+    ext2_warning ("cannot clear the needs_recovery flag on disk: %s",
+		  strerror (err));
 }
 
 void
 diskfs_readonly_changed (int readonly)
 {
+  /* Like ext4 on a read-only remount: checkpoint the journal, empty the
+     log and clear the needs_recovery flag, while the store is still
+     writable.  diskfs_set_readonly has already synced.  */
+  if (readonly && ext2_journal)
+    diskfs_journal_shutdown ();
+
   allocate_mod_map ();
 
   (*(readonly ? store_set_flags : store_clear_flags)) (store, STORE_READONLY);
@@ -262,4 +384,15 @@ diskfs_readonly_changed (int readonly)
 
   if (!readonly && !(sblock->s_state & htole16 (EXT2_VALID_FS)))
     ext2_warning ("UNCLEANED FILESYSTEM NOW WRITABLE");
+
+  /* The log is empty: diskfs_hard_readonly keeps a filesystem whose
+     journal needs recovery from getting here.  */
+  if (!readonly && !ext2_journal
+      && (sblock->s_feature_compat & EXT3_FEATURE_COMPAT_HAS_JOURNAL))
+    ext2_start_journal ();
+
+  /* A filesystem mounted read-only, as the root is, gets here before
+     anything frees its orphans: the mount leaves them alone.  */
+  if (!readonly)
+    ext2_recover_orphan_list ();
 }

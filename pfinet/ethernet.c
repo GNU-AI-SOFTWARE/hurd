@@ -182,7 +182,12 @@ ethernet_initialize (void)
   pthread_t thread;
   error_t err;
   etherport_bucket = ports_create_bucket ();
+  if (!etherport_bucket)
+    perror ("ports_create_bucket");
+
   etherreadclass = ports_create_class (0, 0);
+  if (!etherreadclass)
+    perror ("ports_create_class");
 
   err = pthread_create (&thread, NULL, ethernet_thread, NULL);
   if (!err)
@@ -207,8 +212,10 @@ ethernet_open (struct device *dev)
 			   sizeof (struct port_info), &edev->readpt);
   assert_perror_backtrace (err);
   edev->readptname = ports_get_right (edev->readpt);
-  mach_port_insert_right (mach_task_self (), edev->readptname, edev->readptname,
-			  MACH_MSG_TYPE_MAKE_SEND);
+  err = mach_port_insert_right (mach_task_self (), edev->readptname,
+				edev->readptname, MACH_MSG_TYPE_MAKE_SEND);
+  if (err)
+    error (2, err, "mach_port_insert_right");
 
   mach_port_set_qlimit (mach_task_self (), edev->readptname, MACH_PORT_QLIMIT_MAX);
 
@@ -296,11 +303,13 @@ ethernet_xmit (struct sk_buff *skb, struct device *dev)
 	  ethernet_close (dev);
 	  ethernet_open (dev);
 	}
-      else
+      else if (err)
 	{
-	  assert_perror_backtrace (err);
-	  assert_backtrace (count == skb->len);
+	  retbuf.tx_dropped++;
+	  break;
 	}
+      else
+	assert_backtrace (count == skb->len);
     }
   while (err);
 
@@ -336,13 +345,15 @@ setup_ethernet_device (char *name, struct device **device)
 
   edev = calloc (1, sizeof (struct ether_device));
   if (!edev)
-    error (2, ENOMEM, "%s", name);
+    error (2, errno, "%s", name);
   edev->next = ether_dev;
   ether_dev = edev;
 
   *device = dev = &edev->dev;
 
   dev->name = strdup (name);
+  if (!dev->name)
+    error (2, errno, "%s", name);
   /* Functions.  These ones are the true "hardware layer" in Linux.  */
   dev->open = 0;		/* We set up before calling dev_open.  */
   dev->stop = ethernet_stop;

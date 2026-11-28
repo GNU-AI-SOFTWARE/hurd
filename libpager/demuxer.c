@@ -316,8 +316,9 @@ pager_start_workers (struct port_bucket *pager_bucket,
 		     struct pager_requests **out_requests)
 {
   error_t err;
-  int i;
-  pthread_t t;
+  size_t i;
+  pthread_t service_paging_pthread;
+  pthread_t worker_pthreads[WORKER_COUNT];
   struct pager_requests *requests;
   struct rlimit limits = { RLIM_INFINITY, RLIM_INFINITY };
 
@@ -330,8 +331,8 @@ pager_start_workers (struct port_bucket *pager_bucket,
   requests = malloc (sizeof *requests);
   if (requests == NULL)
     {
-      err = ENOMEM;
-      goto done;
+      err = errno;
+      goto error;
     }
 
   requests->bucket = pager_bucket;
@@ -340,8 +341,8 @@ pager_start_workers (struct port_bucket *pager_bucket,
   requests->queue_in = malloc (sizeof *requests->queue_in);
   if (requests->queue_in == NULL)
     {
-      err = ENOMEM;
-      goto done;
+      err = errno;
+      goto free_requests;
     }
   queue_init (requests->queue_in);
   /* Until the workers are inhibited, both queues are the same.  */
@@ -352,10 +353,11 @@ pager_start_workers (struct port_bucket *pager_bucket,
   pthread_mutex_init (&requests->lock, NULL);
 
   /* Make a thread to service paging requests.  */
-  err = pthread_create (&t, NULL, service_paging_requests, requests);
+  err = pthread_create (&service_paging_pthread, NULL,
+			service_paging_requests, requests);
   if (err)
-    goto done;
-  pthread_detach (t);
+    goto free_queue;
+  pthread_detach (service_paging_pthread);
 
   for (i = 0; i < WORKER_COUNT; i++)
     {
@@ -363,21 +365,34 @@ pager_start_workers (struct port_bucket *pager_bucket,
       requests->workers[i].tag = 0;
       queue_init (&requests->workers[i].queue);
 
-      err = pthread_create (&t, NULL, &worker_func, &requests->workers[i]);
+      err = pthread_create (&worker_pthreads[i], NULL, &worker_func,
+			    &requests->workers[i]);
       if (err)
-	goto done;
-      pthread_detach (t);
+	goto pthreads_cancel;
+      pthread_detach (worker_pthreads[i]);
     }
 
-done:
-  if (err)
+  *out_requests = requests;
+  return 0;
+
+ pthreads_cancel:
+  for (size_t j = 0; j < i; ++j)
     {
-      free (requests);
-      *out_requests = NULL;
+      pthread_cancel (worker_pthreads[j]);
+      pthread_join (worker_pthreads[j], NULL);
     }
-  else
-    *out_requests = requests;
 
+  pthread_cancel (service_paging_pthread);
+  pthread_join (service_paging_pthread, NULL);
+
+ free_queue:
+  free (requests->queue_in);
+
+ free_requests:
+  free (requests);
+
+ error:
+  *out_requests = NULL;
   return err;
 }
 

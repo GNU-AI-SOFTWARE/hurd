@@ -295,7 +295,7 @@ interrupt_register(int gsi,
   if (err)
     {
       log_error("cannot allocate mach port\n");
-      return NULL;
+      goto free_irq;
     }
 
   irq->port = delivery_port;
@@ -306,10 +306,17 @@ interrupt_register(int gsi,
   if (err)
     {
       log_error("device_intr_register failed with %d\n", err);
-      return NULL;
+      goto deallocate_delivery_port;
     }
 
   return irq;
+
+ deallocate_delivery_port:
+  mach_port_deallocate (mach_task_self (), delivery_port);
+
+ free_irq:
+  free (irq);
+  return NULL;
 }
 
 struct irq *
@@ -366,9 +373,12 @@ irqhelp_remove_interrupt_handler(struct irq *irq)
   irq->shutdown = true;
 
   /* Turn port into dead name */
-  mach_port_insert_right (mach_task_self (), irq->port, irq->port,
-                          MACH_MSG_TYPE_MAKE_SEND);
-  mach_port_mod_refs (mach_task_self (), irq->port,
-                      MACH_PORT_RIGHT_RECEIVE, -1);
-  return 0;
+  error_t err = mach_port_insert_right (mach_task_self (), irq->port,
+					irq->port, MACH_MSG_TYPE_MAKE_SEND);
+  if (err)
+    return err;
+
+  err = mach_port_mod_refs (mach_task_self (), irq->port,
+			    MACH_PORT_RIGHT_RECEIVE, -1);
+  return err;
 }

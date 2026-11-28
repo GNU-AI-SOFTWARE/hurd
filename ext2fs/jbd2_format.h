@@ -37,6 +37,21 @@
 
 #define JBD2_PACKED __attribute__((packed))
 
+/* Journal superblock features.  This journal writes 32-bit block tags
+   without checksums, and revoke records.  */
+#define JBD2_FEATURE_COMPAT_CHECKSUM	  0x00000001	/* v1 commit checksums */
+#define JBD2_FEATURE_INCOMPAT_REVOKE	  0x00000001	/* Revoke blocks */
+#define JBD2_FEATURE_INCOMPAT_64BIT	  0x00000002	/* 64-bit block tags */
+#define JBD2_FEATURE_INCOMPAT_ASYNC_COMMIT 0x00000004
+#define JBD2_FEATURE_INCOMPAT_CSUM_V2	  0x00000008
+#define JBD2_FEATURE_INCOMPAT_CSUM_V3	  0x00000010
+#define JBD2_FEATURE_INCOMPAT_FAST_COMMIT 0x00000020
+
+/* The features a journal may have for this implementation to write it.  */
+#define JBD2_KNOWN_COMPAT_FEATURES	0
+#define JBD2_KNOWN_ROCOMPAT_FEATURES	0
+#define JBD2_KNOWN_INCOMPAT_FEATURES	JBD2_FEATURE_INCOMPAT_REVOKE
+
 /**
  * The Journal Superblock (Version 2).
  * Lives at the very start of the journal partition (typically Inode 8).
@@ -92,6 +107,19 @@ typedef struct JBD2_PACKED journal_block_tag_s
   uint32_t t_blocknr;		/* The 32-bit physical block number */
   uint32_t t_flags;		/* See flags below */
 } journal_block_tag_t;
+
+/**
+ * The Revoke Block header.
+ * Followed by big-endian 32-bit block numbers (64-bit ones only with the
+ * 64BIT feature, which this journal does not use).  Recovery skips the
+ * copies of a revoked block in the revoking transaction and in older
+ * ones.
+ */
+typedef struct JBD2_PACKED journal_revoke_header_s
+{
+  journal_header_t r_header;	/* h_blocktype = JBD2_REVOKE_BLOCK */
+  uint32_t r_count;		/* Bytes used in this block, header included */
+} journal_revoke_header_t;
 
 /* Flags for the Block Tag */
 #define JBD2_FLAG_ESCAPE    1	/* The data block starts with magic number (escaped) */

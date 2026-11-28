@@ -580,6 +580,9 @@ parse_opt (int opt, char *arg, struct argp_state *state)
 
     case 'S':
       seed_file = strdup (arg);
+      if (!seed_file)
+	argp_failure (state, 1, errno, "Failed to allocate memory for"
+				       " seed_file");
       break;
     }
   return 0;
@@ -655,6 +658,8 @@ arrange_shutdown_notification (void)
   struct port_info *pi;
 
   shutdown_notify_class = ports_create_class (0, 0);
+  if (!shutdown_notify_class)
+    return errno;
 
   if (signal (SIGTERM, sigterm_handler) == SIG_ERR)
     return errno;

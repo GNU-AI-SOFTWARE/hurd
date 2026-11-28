@@ -352,8 +352,9 @@ error_t diskfs_set_statfs (fsys_statfsbuf_t *statfsbuf);
    diskfs_clear_directory, and diskfs_init_dir, then lookups for `..'
    might have the flag SPEC_DOTDOT or'd in.  This has the following special
    meaning:
-   For LOOKUP: DP should be unlocked and its reference dropped before
-               returning.
+   For LOOKUP: if the lookup succeeds, DP should be unlocked and its
+               reference dropped before returning; if it fails, DP is
+               left as it was given, locked, with its reference.
    For RENAME and REMOVE: The node being found (*NP) is already held
                locked, so don't lock it or add a reference to it.
    (SPEC_DOTDOT will not be given with CREATE.)
@@ -559,8 +560,12 @@ void diskfs_journal_stop_transaction (diskfs_transaction_t *txn);
    operation (e.g., the directory has the O_SYNC flag).
 
    This function consumes TXN. The caller must not use TXN after this call,
-   and it MUST NOT call diskfs_journal_stop_transaction on it. */
-void diskfs_journal_commit_transaction (diskfs_transaction_t *txn);
+   and it MUST NOT call diskfs_journal_stop_transaction on it.
+
+   Returns 0 once the transaction is durable, or an error if its commit,
+   or an earlier one, failed (EIO, say); the journal may then refuse every
+   later commit with that error too.  */
+error_t diskfs_journal_commit_transaction (diskfs_transaction_t *txn);
 
 /* Flags the transaction TXN to require a synchronous commit upon completion.
    This is used by nested filesystem operations that receive a request for
@@ -584,6 +589,15 @@ int diskfs_journal_needs_sync (diskfs_transaction_t *txn);
    remaining transactions, and marking the journal clean on disk).
    The default definition does nothing.  */
 void diskfs_journal_shutdown (void);
+
+/* Called by an operation that failed with ENOSPC, once it holds no
+   transaction handle and no node lock.  Blocks the operation freed, or
+   other operations of its transaction, can be kept from reuse until that
+   transaction commits; a journal may then commit and wait for them.
+   Returns non-zero if the operation should be done again: RETRIES, zero
+   at the start of the operation, counts the tries.  The default
+   definition returns 0.  */
+int diskfs_journal_should_retry_alloc (int *retries);
 
 /* Orphan Inode List hooks.
    These are called by libdiskfs when a file is unlinked (nlink drops to
@@ -896,8 +910,9 @@ diskfs_disknode_node (struct disknode *disknode)
    diskfs_clear_directory, and diskfs_init_dir, then lookups for `..'
    might have the flag SPEC_DOTDOT or'd in.  This has the following special
    meaning:
-   For LOOKUP: DP should be unlocked and its reference dropped before
-               returning.
+   For LOOKUP: if the lookup succeeds, DP should be unlocked and its
+               reference dropped before returning; if it fails, DP is
+               left as it was given, locked, with its reference.
    For RENAME and REMOVE: The node being found (*NP) is already held
                locked, so don't lock it or add a reference to it.
    (SPEC_DOTDOT will not be given with CREATE.)

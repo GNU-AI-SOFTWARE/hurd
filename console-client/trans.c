@@ -141,9 +141,13 @@ netfs_attempt_mksymlink (struct iouser *cred, struct node *np,
 {
   if (!np->nn->node)
     {
+      char *symlink_path = strdup (name);
+      if (!symlink_path)
+	return errno;
+
       if (np->nn->symlink_path)
 	free (np->nn->symlink_path);
-      np->nn->symlink_path = strdup (name);
+      np->nn->symlink_path = symlink_path;
       return 0;
     }
   else if (np->nn->node->mksymlink)
@@ -478,7 +482,8 @@ netfs_attempt_link (struct iouser *user, struct node *dir,
 
 /* Attempt to create an anonymous file related to DIR (which is
    locked) for USER with MODE.  Set *NP to the returned file upon
-   success. No matter what, unlock DIR.  */
+   success. *NP should be locked on success; no matter what, unlock DIR
+   before returning. */
 error_t
 netfs_attempt_mkfile (struct iouser *user, struct node *dir,
 			     mode_t mode, struct node **np)
@@ -487,13 +492,9 @@ netfs_attempt_mkfile (struct iouser *user, struct node *dir,
   struct netnode *nn;
 
   err = fshelp_access (&dir->nn_stat, S_IWRITE, user);
-  if (err)
-    {
-      *np = 0;
-      return err;
-    }
-
   pthread_mutex_unlock (&dir->lock);
+  if (err)
+    return err;
 
   nn = calloc (1, sizeof (*nn));
   if (!nn)

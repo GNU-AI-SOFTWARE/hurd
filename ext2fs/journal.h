@@ -53,37 +53,96 @@ typedef struct journal journal_t;
 /* Initialize the journal subsystem using the inode provided (usually Inode 8). */
 journal_t *journal_create (struct node *journal_inode);
 
+/* What journal_check finds in a journal's superblock on disk.  */
+enum journal_state
+{
+  JOURNAL_USABLE,		/* Empty log, features this journal writes.  */
+  JOURNAL_NEEDS_REPLAY,		/* The log holds transactions that were never
+				   replayed, the journal was aborted, or the
+				   superblock is unreadable.  e2fsck must run
+				   first.  */
+  JOURNAL_UNSUPPORTED		/* Empty log, but a feature this journal does
+				   not write, such as 64-bit tags or
+				   checksums.  */
+};
+
+/* Look at the superblock of the journal in JOURNAL_INODE on disk.
+   JOURNAL_INODE is locked.  */
+enum journal_state journal_check (struct node *journal_inode);
+
 /**
  * A block device filter layer for the VFS pager's write path.
  * Replaces raw store_write calls to safely intercept deadlock hazards.
  * When the pager attempts to write a block that is actively locked by a
  * running or committing transaction (rushing the transaction commit cycle),
- * this function redirects the payload into temporary storage (the Lifeboat
- * cache). This preserves the Write-Ahead Log (WAL) ordering and prevents
- * the VM pager from deadlocking the filesystem. Safe blocks are coalesced
- * and written normally to disk.
+ * this function takes the payload into the block's journal shadow and
+ * writes it home after the commit.  This preserves the Write-Ahead Log
+ * (WAL) ordering and prevents the VM pager from deadlocking the
+ * filesystem.  Safe blocks are coalesced and written normally to disk.
+ * DISK_CACHE is true for writes of the disk cache, false for those of a
+ * file pager.
  */
 error_t
 journal_store_write (block_t start_block, size_t length, void *buf,
-		     size_t *amount);
+		     size_t *amount, int disk_cache);
 
 /**
  * A block device filter layer for the VFS pager's read path.
- * Passes the read through to the underlying physical disk, and then
- * transparently overlays any fresh data from the temporary Lifeboat cache.
- * This ensures that reads of blocks which were recently intercepted and
- * redirected to temporary storage (due to rushing the transaction cycle)
- * return the most up-to-date data, maintaining strict cache coherence
- * without blocking the pager.
+ * Passes the read through to the underlying physical disk, and returns
+ * the journal shadow instead for blocks whose pager writes were taken in
+ * before their transaction committed, so that such reads get the latest
+ * data without blocking the pager.
  */
 error_t
 journal_store_read (block_t start_block, size_t length, void **buf,
 		    size_t *read_amount);
 
 /**
- * Records a range of deleted blocks so they can be unpinned from older
- * checkpoint lists AFTER this transaction safely commits.
+ * Same as journal_get_write_access, for a metadata block whose live bytes
+ * are outside the disk cache, such as a directory block edited through
+ * the directory's file pager.  The journal makes no copy of its own; the
+ * caller supplies the edited image through journal_mark_dirty_external,
+ * or gives the block up through journal_release_access.
  */
-void journal_record_freed_blocks (block_t start, unsigned long count);
+error_t journal_get_write_access_external (diskfs_transaction_t *txn,
+					   block_t fs_blocknr);
+
+/**
+ * Hands the journal the edited image of FS_BLOCKNR, block_size bytes at
+ * DATA.  DATA may be a mapping of the block.  Returns EIO when DATA
+ * cannot be read.
+ */
+error_t journal_mark_dirty_external (diskfs_transaction_t *txn,
+				     block_t fs_blocknr, const void *data);
+
+/**
+ * Gives up FS_BLOCKNR, reserved with journal_get_write_access_external,
+ * when the transaction has no image of it yet.
+ */
+void journal_release_access (diskfs_transaction_t *txn, block_t fs_blocknr);
+
+/**
+ * Records a range of deleted blocks so they can be unpinned from older
+ * checkpoint lists AFTER this transaction safely commits.  Returns 1 if
+ * the range was recorded: the journal then hands it back with
+ * ext2_release_busy_blocks once the commit is done.
+ */
+int journal_record_freed_blocks (diskfs_transaction_t *txn, block_t start, unsigned long count);
+
+/**
+ * Waits until the transaction committing now has handed its freed blocks
+ * back to the allocator.  TXN is the caller's handle.  Returns 1 after
+ * such a wait, 0 if there was nothing the caller can wait for.
+ */
+int journal_wait_freed_blocks (diskfs_transaction_t *txn);
+
+/**
+ * Marks the calling thread as running a pager callback (ON = 1) or done
+ * with it (ON = 0).  A pager thread must never wait on the journal: an
+ * RPC thread inside a transaction may be waiting on it for a page.  While
+ * marked, diskfs_journal_start_transaction joins the transaction that a
+ * commit is draining instead of waiting for its successor.
+ */
+void journal_thread_set_pager (int on);
 
 #endif //_JOURNAL_H

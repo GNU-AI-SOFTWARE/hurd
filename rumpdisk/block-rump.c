@@ -1,7 +1,7 @@
 /*
  * Rump block driver support
  *
- * Copyright (C) 2019 Free Software Foundation
+ * Copyright (C) 2019, 2026 Free Software Foundation
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -25,6 +25,10 @@
 #include <unistd.h>
 #include <sys/mman.h>
 
+#if __has_include(<stdcountof.h>)
+#include <stdcountof.h>
+#endif
+
 #include <mach.h>
 #include <mach/gnumach.h>
 #include <mach/port.h>
@@ -47,10 +51,13 @@
 #define BLKRRPART  0x125F     /* re-read partition table */
 
 #define DISK_NAME_LEN 32
-#define MAX_DISK_DEV 2
+
+#if !__has_include(<stdcountof.h>)
+#define countof(arr) (sizeof (arr) / sizeof ((arr)[0]))
+#endif
 
 #ifdef _RUMP_SATA
-#define RUMP_TYPE_STRING "rump SATA/IDE"
+#define RUMP_TYPE_STRING "rump SATA/IDE/NVMe"
 #else
 #define RUMP_TYPE_STRING "rump USB"
 #endif
@@ -122,9 +129,10 @@ static boolean_t
 is_disk_device (const char *name)
 {
   const char *dev;
-  const char *allowed_devs[MAX_DISK_DEV] = {
+  const char *allowed_devs[] = {
 #ifdef _RUMP_SATA
     "wd",
+    "ld",
 #else
     "sd",
 #endif
@@ -132,7 +140,7 @@ is_disk_device (const char *name)
   };
   uint8_t i;
 
-  for (i = 0; i < MAX_DISK_DEV; i++)
+  for (i = 0; i < countof(allowed_devs); i++)
     {
       dev = allowed_devs[i];
       /* /dev/XXN but we only care about /dev/XX prefix */
@@ -171,6 +179,18 @@ rumpdisk_device_init (void)
       device_t device;
 
 #ifdef _RUMP_SATA
+      if (! device_open (device_master, D_READ, "ld0", &device)
+       || ! device_open (device_master, D_READ, "ld1", &device)
+       || ! device_open (device_master, D_READ, "ld3", &device)
+       || ! device_open (device_master, D_READ, "ld2", &device))
+    {
+      device_close (device);
+      mach_port_deallocate (mach_task_self (), device);
+      fprintf(stderr, "Kernel is already driving a Logic Disk device, skipping probing disks\n");
+      fflush(stderr);
+      disabled = 1;
+      return;
+    }
 #if 0
       if (! device_open (device_master, D_READ, "hd0", &device)
        || ! device_open (device_master, D_READ, "hd1", &device)

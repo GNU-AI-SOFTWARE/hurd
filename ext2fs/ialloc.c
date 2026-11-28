@@ -59,6 +59,8 @@ diskfs_free_node (struct node *np, mode_t old_mode)
   unsigned long bit;
   struct ext2_group_desc *gdp;
   ino_t inum = np->cache_id;
+  block_t gdp_block, gdp_bitmap_blk;
+  diskfs_transaction_t *txn = journal_thread_transaction ();
 
   assert_backtrace (!diskfs_readonly);
 
@@ -79,8 +81,13 @@ diskfs_free_node (struct node *np, mode_t old_mode)
   bit = (inum - 1) % le32toh (sblock->s_inodes_per_group);
 
   gdp = group_desc (block_group);
-  bh = disk_cache_block_ref (le32toh (gdp->bg_inode_bitmap));
+  gdp_block = boffs_block (bptr_offs (gdp));
+  gdp_bitmap_blk = le32toh (gdp->bg_inode_bitmap);
+  bh = disk_cache_block_ref (gdp_bitmap_blk);
 
+  /* XXX TODO: Called under global_lock; see ext2_free_blocks.  */
+  journal_get_write_access (txn, gdp_bitmap_blk);
+  journal_get_write_access (txn, gdp_block);
   if (!clear_bit (bit, bh))
     ext2_warning ("bit already cleared for inode %" PRIu64, inum);
   else
@@ -123,6 +130,7 @@ ext2_alloc_inode (ino_t dir_inum, mode_t mode)
   ino_t inum;
   struct ext2_group_desc *gdp;
   struct ext2_group_desc *tmp;
+  diskfs_transaction_t *txn = journal_thread_transaction ();
 
   pthread_spin_lock (&global_lock);
 
@@ -228,6 +236,8 @@ repeat:
        find_first_zero_bit ((uint32_t *) bh, le32toh (sblock->s_inodes_per_group)))
       < le32toh (sblock->s_inodes_per_group))
     {
+      /* XXX TODO: Called under global_lock; see ext2_free_blocks.  */
+      journal_get_write_access (txn, le32toh (gdp->bg_inode_bitmap));
       if (set_bit (inum, bh))
 	{
 	  ext2_warning ("bit already set for inode %" PRIu64, inum);
@@ -258,6 +268,7 @@ repeat:
       goto sync_out;
     }
 
+  journal_get_write_access (txn, boffs_block (bptr_offs (gdp)));
   gdp->bg_free_inodes_count = htole16 (le16toh (gdp->bg_free_inodes_count) - 1);
   if (S_ISDIR (mode))
     gdp->bg_used_dirs_count = htole16 (le16toh (gdp->bg_used_dirs_count) + 1);
@@ -273,12 +284,21 @@ repeat:
   alloc_sync (0);
 
   /* Make sure the coming read_node won't complain about bad
-     fields.  */
-  {
-    struct ext2_inode *di = dino_ref (inum);
-    memset (di, 0, EXT2_INODE_SIZE (sblock));
-    dino_deref (di);
-  }
+     fields.  The inode block is reserved first, like any other edit of
+     it: without the reservation the zeroes could reach the disk outside
+     the transaction, and a pager write while the block's previous
+     version commits would not be held for this one.  On failure INUM is
+     0, which is no inode.  */
+  if (inum)
+    {
+      struct ext2_inode *di = dino_ref (inum);
+      block_t block = boffs_block (bptr_offs (di));
+
+      journal_get_write_access (txn, block);
+      memset (di, 0, EXT2_INODE_SIZE (sblock));
+      journal_mark_dirty (txn, block);
+      dino_deref (di);
+    }
 
   return inum;
 }
@@ -343,6 +363,7 @@ diskfs_alloc_node (struct node *dir, mode_t mode, struct node **node)
   diskfs_node_disknode (np)->info.i_next_alloc_goal = 0;
   diskfs_node_disknode (np)->info.i_prealloc_block = 0;
   diskfs_node_disknode (np)->info.i_prealloc_count = 0;
+  diskfs_node_disknode (np)->info.i_prealloc_size = 0;
   diskfs_node_disknode (np)->on_orphan_list = 0;
   diskfs_node_disknode (np)->orphan_prev = NULL;
   diskfs_node_disknode (np)->orphan_next = NULL;

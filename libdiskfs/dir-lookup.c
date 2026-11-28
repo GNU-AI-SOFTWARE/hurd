@@ -29,26 +29,23 @@
 #include "priv.h"
 #include "fs_S.h"
 
-/* Implement dir_lookup as described in <hurd/fs.defs>. */
-kern_return_t
-diskfs_S_dir_lookup (struct protid *dircred,
-		     const_string_t filename,
-		     int flags,
-		     mode_t mode,
-		     retry_type *do_retry,
-		     string_t retry_name,
-		     mach_port_t *retry_port,
-		     mach_msg_type_name_t *retry_port_type)
+/* One try of dir_lookup; see diskfs_retry_enospc.  */
+static error_t
+try_lookup (struct protid *dircred,
+	    const_string_t filename,
+	    int flags,
+	    mode_t mode,
+	    retry_type *do_retry,
+	    string_t retry_name,
+	    mach_port_t *retry_port,
+	    mach_msg_type_name_t *retry_port_type)
 {
   struct node *dnp;
   struct node *np;
   int nsymlinks = 0;
   char *nextname;
   char *relpath;
-  int nextnamelen;
   error_t err = 0;
-  char *pathbuf = 0;
-  int newnamelen;
   int create, excl;
   int lastcomp = 0;
   int newnode = 0;
@@ -100,7 +97,7 @@ diskfs_S_dir_lookup (struct protid *dircred,
   dnp = dircred->po->np;
   pthread_mutex_lock (&dnp->lock);
 
-  diskfs_nref (dnp);		/* acquire a reference for later diskfs_nput */
+  diskfs_nref (dnp);		/* acquire a reference for later diskfs_nrele */
 
   do
     {
@@ -169,6 +166,7 @@ diskfs_S_dir_lookup (struct protid *dircred,
 		  else if (!lastcomp)
 		    strcpy (retry_name, nextname);
 		  err = 0;
+		  pthread_mutex_unlock (&dnp->lock);
 		  goto out;
 		}
 	    }
@@ -185,6 +183,7 @@ diskfs_S_dir_lookup (struct protid *dircred,
 	      else if (!lastcomp)
 		strcpy (retry_name, nextname);
 	      err = 0;
+	      pthread_mutex_unlock (&dnp->lock);
 	      goto out;
 	    }
 	  else
@@ -207,13 +206,21 @@ diskfs_S_dir_lookup (struct protid *dircred,
 	      if (diskfs_synchronous)
 		{
 		  diskfs_file_update (dnp, 1);
-		  diskfs_file_update (np, 1);
+		  /* A failed create leaves no node.  */
+		  if (!err)
+		    diskfs_file_update (np, 1);
 		}
 	      newnode = 1;
 	    }
 	  else
 	    diskfs_drop_dirstat (dnp, ds);
 	}
+
+      /* The rest only needs a reference to DNP, as in libnetfs: unlock it,
+	 unless NP is DNP itself.  A symlink locks it again to look up the
+	 next name in it.  */
+      if (np != dnp)
+	pthread_mutex_unlock (&dnp->lock);
 
       if (err)
 	goto out;
@@ -230,8 +237,7 @@ diskfs_S_dir_lookup (struct protid *dircred,
 	  mach_port_t dirport;
 	  struct iouser *user;
 
-	  /* Create an unauthenticated port for DNP, and then
-	     unlock it. */
+	  /* Create an unauthenticated port for DNP.  */
 	  err = iohelp_create_empty_iouser (&user);
 	  if (! err)
 	    {
@@ -250,8 +256,6 @@ diskfs_S_dir_lookup (struct protid *dircred,
 	    goto out;
 
 	  dirport = ports_get_send_right (newpi);
-	  if (np != dnp)
-	    pthread_mutex_unlock (&dnp->lock);
 
 	  struct fshelp_stat_cookie2 cookie = {
 	    .statp = &np->dn_stat,
@@ -328,8 +332,6 @@ diskfs_S_dir_lookup (struct protid *dircred,
 						      &np->transbox);
 		  if (complete_path != translator_path)
 		    free(complete_path);
-		  if (err)
-		    goto out;
 		}
 
 	      goto out;
@@ -340,22 +342,8 @@ diskfs_S_dir_lookup (struct protid *dircred,
 
 	  /* ENOENT means there was a hiccup, and the translator
 	     vanished while NP was unlocked inside fshelp_fetch_root.
-	     Reacquire the locks, and continue as normal. */
+	     Continue as normal. */
 	  err = 0;
-	  if (np != dnp)
-	    {
-	      if (!strcmp (filename, ".."))
-		pthread_mutex_lock (&dnp->lock);
-	      else
-		{
-		  if (pthread_mutex_trylock (&dnp->lock))
-		    {
-		      pthread_mutex_unlock (&np->lock);
-		      pthread_mutex_lock (&dnp->lock);
-		      pthread_mutex_lock (&np->lock);
-		    }
-		}
-	    }
 	}
 
       if (S_ISLNK (np->dn_stat.st_mode)
@@ -363,6 +351,8 @@ diskfs_S_dir_lookup (struct protid *dircred,
 	      || mustbedir	/* "foo/" must see that foo points to a dir */
 	      || !(flags & (O_NOLINK|O_NOTRANS))))
 	{
+	  size_t nextnamelen, newnamelen, linklen;
+	  char *linkbuf;
 	  /* Handle symlink interpretation */
 
 	  if (nsymlinks++ > diskfs_maxsymlinks)
@@ -371,16 +361,17 @@ diskfs_S_dir_lookup (struct protid *dircred,
 	      goto out;
 	    }
 
-	  nextnamelen = nextname ? strlen (nextname) + 1 : 0;
-	  newnamelen = nextnamelen + np->dn_stat.st_size + 1 + 1;
+	  linklen = np->dn_stat.st_size;
 
-	  pathbuf = alloca (newnamelen);
+	  nextnamelen = nextname ? strlen (nextname) + 1 : 0;
+	  newnamelen = nextnamelen + linklen + 1 + 1;
+	  linkbuf = alloca (newnamelen);
 
 	  if (diskfs_read_symlink_hook)
-	    err = (*diskfs_read_symlink_hook)(np, pathbuf);
+	    err = (*diskfs_read_symlink_hook)(np, linkbuf);
 	  if (!diskfs_read_symlink_hook || err == EINVAL)
 	    {
-	      err = diskfs_node_rdwr (np, pathbuf,
+	      err = diskfs_node_rdwr (np, linkbuf,
 					0, np->dn_stat.st_size, 0,
 					dircred, &amt);
 	      if (!err)
@@ -389,34 +380,34 @@ diskfs_S_dir_lookup (struct protid *dircred,
 	  if (err)
 	    goto out;
 
-	  if (np->dn_stat.st_size == 0)	/* symlink to "" */
+	  if (linklen == 0)	/* symlink to "" */
 	    filename = nextname;
 	  else
 	    {
 	      if (nextname)
 		{
-		  pathbuf[np->dn_stat.st_size] = '/';
-		  memcpy (pathbuf + np->dn_stat.st_size + 1,
-			  nextname, nextnamelen - 1);
+		  linkbuf[linklen] = '/';
+		  memcpy (linkbuf + linklen + 1, nextname,
+		          nextnamelen - 1);
 		}
 	      if (mustbedir)
 		{
-		  pathbuf[nextnamelen + np->dn_stat.st_size] = '/';
-		  pathbuf[nextnamelen + np->dn_stat.st_size + 1] = '\0';
+		  linkbuf[nextnamelen + linklen] = '/';
+		  linkbuf[nextnamelen + linklen + 1] = '\0';
 		}
 	      else
-		pathbuf[nextnamelen + np->dn_stat.st_size] = '\0';
+		linkbuf[nextnamelen + linklen] = '\0';
 
-	      if (pathbuf[0] == '/')
+	      if (linkbuf[0] == '/')
 		{
 		  /* Punt to the caller.  */
 		  *do_retry = FS_RETRY_MAGICAL;
 		  *retry_port = MACH_PORT_NULL;
-		  strcpy (retry_name, pathbuf);
+		  strcpy (retry_name, linkbuf);
 		  goto out;
 		}
 
-	      filename = pathbuf;
+	      filename = linkbuf;
 	      mustbedir = 0;
 	    }
 
@@ -425,6 +416,7 @@ diskfs_S_dir_lookup (struct protid *dircred,
 
 	  diskfs_nput (np);
 	  np = 0;
+	  pthread_mutex_lock (&dnp->lock);
 
 	  if (filename == 0)	/* symlink to "" was the last component */
 	    {
@@ -437,10 +429,7 @@ diskfs_S_dir_lookup (struct protid *dircred,
 	{
 	  /* Handle normal nodes */
 	  filename = nextname;
-	  if (np == dnp)
-	    diskfs_nrele (dnp);
-	  else
-	    diskfs_nput (dnp);
+	  diskfs_nrele (dnp);
 	  if (!lastcomp)
 	    {
 	      dnp = np;
@@ -554,20 +543,13 @@ diskfs_S_dir_lookup (struct protid *dircred,
 	err = errno;
 
       *retry_port = ports_get_right (newpi);
-      ports_port_deref (newpi);
-      newpi = 0;
     }
 
  out:
   if (np)
-    {
-      if (dnp == np)
-	diskfs_nrele (np);
-      else
-	diskfs_nput (np);
-    }
+    diskfs_nput (np);
   if (dnp)
-    diskfs_nput (dnp);
+    diskfs_nrele (dnp);
 
   if (newpi)
     ports_port_deref (newpi);
@@ -578,4 +560,30 @@ diskfs_S_dir_lookup (struct protid *dircred,
   free (relpath);
 
   return err;
+}
+
+/* Implement dir_lookup as described in <hurd/fs.defs>. */
+kern_return_t
+diskfs_S_dir_lookup (struct protid *dircred,
+		     const_string_t filename,
+		     int flags,
+		     mode_t mode,
+		     retry_type *do_retry,
+		     string_t retry_name,
+		     mach_port_t *retry_port,
+		     mach_msg_type_name_t *retry_port_type)
+{
+  /* Only a create can need a block.  */
+  if (!(flags & O_CREAT))
+    return try_lookup (dircred, filename, flags, mode, do_retry, retry_name,
+		       retry_port, retry_port_type);
+
+  /* try_lookup cuts FILENAME at each slash, and a retry needs it whole:
+     each try gets a copy.  */
+  size_t len = strlen (filename) + 1;
+  char *name = alloca (len);
+  return diskfs_retry_enospc ((memcpy (name, filename, len),
+			       try_lookup (dircred, name, flags, mode,
+					   do_retry, retry_name, retry_port,
+					   retry_port_type)));
 }

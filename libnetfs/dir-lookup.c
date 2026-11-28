@@ -47,8 +47,9 @@ netfs_S_dir_lookup (struct protid *dircred,
   char *nextname;
   char *relpath;
   error_t err;
+  struct peropen *newpo = NULL;
   struct protid *newpi = NULL;
-  struct iouser *user;
+  struct iouser *user = NULL;
 
   if (!dircred)
     return EOPNOTSUPP;
@@ -209,6 +210,8 @@ netfs_S_dir_lookup (struct protid *dircred,
       if (err)
 	goto out;
 
+      /* If this is translated, start the translator (if necessary)
+	 and return.  */
       if ((((flags & O_NOTRANS) == 0) || !lastcomp || mustbedir)
 	  && ((np->nn_translated & S_IPTRANS)
 	      || S_ISFIFO (np->nn_translated)
@@ -218,31 +221,34 @@ netfs_S_dir_lookup (struct protid *dircred,
 	{
 	  mach_port_t dirport;
 
-	  /* Create an unauthenticated port for DNP, and then
-	     unlock it. */
+	  /* Create an unauthenticated port for DNP.  */
 	  err = iohelp_create_empty_iouser (&user);
 	  if (! err)
 	    {
-	      newpi = netfs_make_protid (netfs_make_peropen (dnp, 0,
-							     dircred->po),
-					 user);
-	      if (! newpi)
-	        {
-		  err = errno;
-		  iohelp_free_iouser (user);
-		}
+	      newpo = netfs_make_peropen (dnp, 0, dircred->po);
+	      if (! newpo)
+		err = errno;
 	    }
 
 	  if (! err)
 	    {
+	      newpi = netfs_make_protid (newpo, user);
+	      if (! newpi)
+		err = errno;
+	    }
+
+	  if (! err)
+	    {
+	      user = NULL;
+	      newpo = NULL;
+
+	      dirport = ports_get_send_right (newpi);
+
 	      struct fshelp_stat_cookie2 cookie = {
 		.statp = &np->nn_stat,
 		.modep = &np->nn_translated,
 		.next = dircred->po,
 	      };
-
-	      dirport = ports_get_send_right (newpi);
-
 	      err = fshelp_fetch_root (&np->transbox,
 				       &cookie,
 				       dirport,
@@ -253,6 +259,7 @@ netfs_S_dir_lookup (struct protid *dircred,
 					: fshelp_short_circuited_callback1),
 				       _netfs_translator_callback2,
 				       do_retry, retry_name, retry_port);
+
 	      /* fetch_root copies DIRPORT for success, so we always should
 		 deallocate our send right.  */
 	      mach_port_deallocate (mach_task_self (), dirport);
@@ -264,6 +271,10 @@ netfs_S_dir_lookup (struct protid *dircred,
 	      if (!err)
 		{
 		  char *end = strchr (retry_name, '\0');
+		  char *translator_path = strdupa (relpath);
+		  char *complete_path;
+		  struct port_info *notify_port;
+
 		  if (mustbedir)
 		    *end++ = '/'; /* Trailing slash.  */
 		  else if (!lastcomp) {
@@ -271,67 +282,56 @@ netfs_S_dir_lookup (struct protid *dircred,
 		      *end++ = '/';
 		    strcpy (end, nextname);
 		  }
+
+		  if (nextname != NULL)
+		    {
+		      /* This was not the last path component.
+			 NEXTNAME points to the next component, locate
+			 the end of the current component and use it
+			 to trim TRANSLATOR_PATH.  */
+		      end = nextname;
+		      while (*end != 0)
+			end--;
+		      translator_path[end - filename_start] = '\0';
+		    }
+
+		  /* Trim trailing slashes.  */
+		  end = &translator_path[strlen (translator_path) - 1];
+		  while (*end == '/' && end >= translator_path)
+		    *end = '\0', end--;
+
+		  if (dircred->po->path == NULL
+		      || !strcmp (dircred->po->path,"."))
+		    /* dircred is the root directory.  */
+		    complete_path = translator_path;
+		  else
+		    {
+			err = asprintf (&complete_path, "%s/%s",
+					dircred->po->path,
+					translator_path);
+			if (err == -1)
+			  {
+			    err = errno;
+			    goto out;
+			  }
+		    }
+		  notify_port = newpi->pi.bucket->notify_port;
+		  err = fshelp_set_active_translator (notify_port,
+						      complete_path,
+						      &np->transbox);
+		  if (complete_path != translator_path)
+		    free (complete_path);
 		}
 
-	      {
-		char *translator_path = strdupa (relpath);
-		char *end;
-		char *complete_path;
-                struct port_info *notify_port;
-
-		if (nextname != NULL)
-		  {
-		    /* This was not the last path component.
-		       NEXTNAME points to the next component, locate
-		       the end of the current component and use it
-		       to trim TRANSLATOR_PATH.  */
-		    end = nextname;
-		    while (*end != 0)
-		      end--;
-		    translator_path[end - filename_start] = '\0';
-		  }
-
-		/* Trim trailing slashes.  */
-		end = &translator_path[strlen (translator_path) - 1];
-		while (*end == '/' && end >= translator_path)
-		  *end = '\0', end--;
-
-		if (dircred->po->path == NULL
-		    || !strcmp (dircred->po->path,"."))
-		  /* dircred is the root directory.  */
-		  complete_path = translator_path;
-		else
-		  {
-		      err = asprintf (&complete_path, "%s/%s", dircred->po->path,
-		                      translator_path);
-		      if (err == -1)
-			{
-			  err = errno;
-			  goto out;
-			}
-		  }
-
-                notify_port = newpi->pi.bucket->notify_port;
-                err = fshelp_set_active_translator (notify_port,
-						    complete_path,
-						    &np->transbox);
-		if (complete_path != translator_path)
-		  free(complete_path);
-		if (err)
-		  {
-		    ports_port_deref (newpi);
-		    goto out;
-		  }
-	      }
-
-	      ports_port_deref (newpi);
 	      goto out;
 	    }
 
 	  ports_port_deref (newpi);
+	  newpi = NULL;
 
-	  /* ENOENT means there was a hiccup, and the translator vanished
-	     while NP was unlocked inside fshelp_fetch_root; continue as normal. */
+	  /* ENOENT means there was a hiccup, and the translator
+	     vanished while NP was unlocked inside fshelp_fetch_root.
+	     Continue as normal. */
 	  err = 0;
 	}
 
@@ -342,8 +342,8 @@ netfs_S_dir_lookup (struct protid *dircred,
 	{
 	  size_t nextnamelen, newnamelen, linklen;
 	  char *linkbuf;
-
 	  /* Handle symlink interpretation */
+
 	  if (nsymlinks++ > netfs_maxsymlinks)
 	    {
 	      err = ELOOP;
@@ -376,7 +376,7 @@ netfs_S_dir_lookup (struct protid *dircred,
 
 	  if (linkbuf[0] == '/')
 	    {
-	      /* Punt to the caller */
+	      /* Punt to the caller.  */
 	      *do_retry = FS_RETRY_MAGICAL;
 	      *retry_port = MACH_PORT_NULL;
 	      strcpy (retry_name, linkbuf);
@@ -394,22 +394,21 @@ netfs_S_dir_lookup (struct protid *dircred,
 	      create = 0;
 	    }
 	  netfs_nput (np);
-	  pthread_mutex_lock (&dnp->lock);
 	  np = 0;
+	  pthread_mutex_lock (&dnp->lock);
 	}
       else
 	{
 	  /* Normal nodes here for next filename component */
 	  filename = nextname;
 	  netfs_nrele (dnp);
-
-	  if (lastcomp)
-	    dnp = 0;
-	  else
+	  if (!lastcomp)
 	    {
 	      dnp = np;
 	      np = 0;
 	    }
+	  else
+	    dnp = 0;
 	}
     }
   while (filename && *filename);
@@ -439,14 +438,22 @@ netfs_S_dir_lookup (struct protid *dircred,
   if (err)
     goto out;
 
-  newpi = netfs_make_protid (netfs_make_peropen (np, flags, dircred->po),
-			     user);
-  if (! newpi)
+  newpo = netfs_make_peropen (np, flags, dircred->po);
+  if (! newpo)
     {
-      iohelp_free_iouser (user);
       err = errno;
       goto out;
     }
+
+  newpi = netfs_make_protid (newpo, user);
+  if (! newpi)
+    {
+      err = errno;
+      goto out;
+    }
+
+  user = NULL;
+  newpo = NULL;
 
   mach_port_t rendezvous = MACH_PORT_NULL;
   struct flock64 lock =
@@ -483,8 +490,10 @@ netfs_S_dir_lookup (struct protid *dircred,
       else
 	{
 	  newpi->po->path = NULL;
-	  int err2 = asprintf (&newpi->po->path, "%s/%s", dircred->po->path, relpath);
-	  /* If asprintf fails set path to NULL so that the if below checks errno. */
+	  int err2 = asprintf (&newpi->po->path, "%s/%s",
+			       dircred->po->path, relpath);
+	  /* If asprintf fails set path to NULL so that the if below
+	     checks errno.  */
 	  if (err2 == -1)
 	    newpi->po->path = NULL;
 	}
@@ -493,7 +502,6 @@ netfs_S_dir_lookup (struct protid *dircred,
 	err = errno;
 
       *retry_port = ports_get_right (newpi);
-      ports_port_deref (newpi);
     }
 
  out:
@@ -501,6 +509,13 @@ netfs_S_dir_lookup (struct protid *dircred,
     netfs_nput (np);
   if (dnp)
     netfs_nrele (dnp);
+  if (newpi)
+    ports_port_deref (newpi);
+  if (newpo)
+    netfs_release_peropen (newpo);
+  if (user)
+    iohelp_free_iouser (user);
   free (relpath);
+
   return err;
 }

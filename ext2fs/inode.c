@@ -65,6 +65,12 @@ diskfs_user_make_node (struct node **npp, struct lookup_context *ctx)
   dn->on_orphan_list = 0;
   dn->orphan_prev = NULL;
   dn->orphan_next = NULL;
+  /* No preallocation window: a node can be dropped before its inode is
+     read (a lookup that lost a race, a failed read), and dropping it
+     gives its window back.  */
+  dn->info.i_prealloc_block = 0;
+  dn->info.i_prealloc_count = 0;
+  dn->info.i_prealloc_size = 0;
   pthread_rwlock_init (&dn->alloc_lock, NULL);
   pokel_init (&dn->indir_pokel, diskfs_disk_pager, disk_cache);
 
@@ -78,6 +84,7 @@ void
 diskfs_node_norefs (struct node *np)
 {
   ext2_orphan_drop_ram_link (np);
+  ext2_discard_prealloc (np);
   if (diskfs_node_disknode (np)->dirents)
     free (diskfs_node_disknode (np)->dirents);
   assert_backtrace (!diskfs_node_disknode (np)->pager);
@@ -102,6 +109,18 @@ diskfs_user_try_dropping_softrefs (struct node *np)
 void
 diskfs_lost_hardrefs (struct node *np)
 {
+  struct disknode *dn = diskfs_node_disknode (np);
+
+  /* The file is closed: give back the rest of its preallocation window,
+     so that it does not leave a reserved gap behind it while it stays in
+     the cache.  NP->lock is held, and diskfs_grow and diskfs_truncate
+     take alloc_lock under it too.  Most files closed have no window;
+     one made after this check is dropped with the node.  */
+  if (!dn->info.i_prealloc_count)
+    return;
+  pthread_rwlock_wrlock (&dn->alloc_lock);
+  ext2_discard_prealloc (np);
+  pthread_rwlock_unlock (&dn->alloc_lock);
 }
 
 /* A new hard reference to a node has been created; it's now OK to
@@ -274,6 +293,7 @@ diskfs_user_read_node (struct node *np, struct lookup_context *ctx)
   info->i_next_alloc_block = 0;
   info->i_next_alloc_goal = 0;
   info->i_prealloc_count = 0;
+  info->i_prealloc_size = 0;
 
   /* Set to a conservative value.  */
   dn->last_page_partially_writable = 0;
@@ -408,17 +428,18 @@ write_node (struct node *np)
   error_t err;
   struct stat *st = &np->dn_stat;
   struct ext2_inode *di;
+  diskfs_transaction_t *txn = journal_thread_transaction ();
 
   ext2_debug ("(%llu)", np->cache_id);
-
-  if (diskfs_node_disknode (np)->info.i_prealloc_count)
-    ext2_discard_prealloc (np);
 
   if (np->dn_stat_dirty)
     {
       struct ext2_inode_info *info = &diskfs_node_disknode (np)->info;
 
-      assert_backtrace (!diskfs_readonly);
+      /* An aborted journal makes the filesystem read-only under nodes
+	 changed before, which file_sync or a drop still writes: into a
+	 transaction that never commits.  */
+      assert_backtrace (!diskfs_readonly || journal_aborted ());
 
       ext2_debug ("writing inode %d to disk", np->cache_id);
 
@@ -428,6 +449,7 @@ write_node (struct node *np)
 
       di = dino_ref (np->cache_id);
 
+      journal_get_write_access (txn, boffs_block (bptr_offs (di)));
       di->i_generation = htole32 (st->st_gen);
 
       /* We happen to know that the stat mode bits are the same
@@ -492,31 +514,33 @@ write_node (struct node *np)
 	info->i_flags |= EXT2_IMMUTABLE_FL;
       di->i_flags = htole32 (info->i_flags);
 
-      /* The i_dtime and other fields here are used by the orphan machinery
-	 so we don't need to touch them here if a node is an orphan.  */
+      /* While NP is on the orphan list, i_dtime holds the next orphan's
+	 inode number, and only orphan.c writes it.  */
       if (!diskfs_node_disknode (np)->on_orphan_list)
 	{
 	  if (st->st_mode == 0)
 	    /* Set dtime non-zero to indicate a deleted file. */
 	    di->i_dtime = htole32 (di->i_mtime);
 	  else
-            {
-              /* We don't clear i_size, i_blocks, and i_translator if mode is 0,
-               to give "undeletion" utilities a chance.  */
-              di->i_dtime = htole32 (0);
-              di->i_size = htole32 (st->st_size);
-              if (sizeof (off_t) >= 8 && !S_ISDIR (st->st_mode))
-                /* 64bit file size */
-                di->i_size_high = htole32 (st->st_size >> 32);
-              di->i_blocks = htole32 (st->st_blocks);
-            }
-
-          if (S_ISCHR(st->st_mode) || S_ISBLK(st->st_mode))
-            di->i_block[0] = htole32 (st->st_rdev);
-          else
-            memcpy (di->i_block, diskfs_node_disknode (np)->info.i_data,
-                    EXT2_N_BLOCKS * sizeof di->i_block[0]);
+	    di->i_dtime = htole32 (0);
 	}
+
+      /* We don't clear i_size, i_blocks, and i_translator if mode is 0,
+	 to give "undeletion" utilities a chance.  */
+      if (st->st_mode != 0)
+	{
+	  di->i_size = htole32 (st->st_size);
+	  if (sizeof (off_t) >= 8 && !S_ISDIR (st->st_mode))
+	    /* 64bit file size */
+	    di->i_size_high = htole32 (st->st_size >> 32);
+	  di->i_blocks = htole32 (st->st_blocks);
+	}
+
+      if (S_ISCHR(st->st_mode) || S_ISBLK(st->st_mode))
+	di->i_block[0] = htole32 (st->st_rdev);
+      else
+	memcpy (di->i_block, diskfs_node_disknode (np)->info.i_data,
+		EXT2_N_BLOCKS * sizeof di->i_block[0]);
       diskfs_end_catch_exception ();
       np->dn_stat_dirty = 0;
 
@@ -556,7 +580,7 @@ write_all_disknodes (void)
 
       /* Sync the indirect blocks here; they'll all be done before any
 	 inodes.  Waiting for them shouldn't be too bad.  */
-      pokel_sync (&diskfs_node_disknode (node)->indir_pokel, 1);
+      pokel_sync_or_release (&diskfs_node_disknode (node)->indir_pokel, 1);
 
       diskfs_set_node_times (node);
 
@@ -573,22 +597,27 @@ write_all_disknodes (void)
 
 /* Sync the info in NP->dn_stat and any associated format-specific
    information to disk.  If WAIT is true, then return only after the
-   physicial media has been completely updated.  */
+   physicial media has been completely updated.
+
+   NP is locked, so with a journal the caller must already hold a handle,
+   taken before the lock: a start here could wait for a commit to drain
+   while holding it.  The inode goes into that handle's transaction, and
+   with WAIT the caller's tail commits it.  */
 void
 diskfs_write_disknode (struct node *np, int wait)
 {
   error_t err;
+  diskfs_transaction_t *txn = journal_thread_transaction ();
+
   struct ext2_inode *di = write_node (np);
   if (!di)
     return;
 
   if (ext2_journal)
     {
-      diskfs_transaction_t *txn = diskfs_journal_start_transaction ();
       record_global_poke (di);
       if (wait)
         diskfs_journal_set_sync (txn);
-      diskfs_journal_stop_transaction (txn);
       return;
     }
 
@@ -601,9 +630,7 @@ diskfs_write_disknode (struct node *np, int wait)
         ext2_warning ("device flush failed: %s", strerror (err));
     }
   else
-    {
-      record_global_poke (di);
-    }
+    record_global_poke (di);
 }
 
 /* Set *ST with appropriate values to reflect the current state of the
@@ -634,6 +661,7 @@ diskfs_set_translator (struct node *np, const char *name, mach_msg_type_number_t
 		       struct protid *cred)
 {
   error_t err;
+  diskfs_transaction_t *txn;
 
   assert_backtrace (!diskfs_readonly);
 
@@ -641,6 +669,7 @@ diskfs_set_translator (struct node *np, const char *name, mach_msg_type_number_t
   if (err)
     return err;
 
+  txn = journal_thread_transaction ();
   /* If xattr is supported for this filesystem, use xattr to store translator
      record, otherwise, use legacy translator record */
   if (EXT2_HAS_COMPAT_FEATURE (sblock, EXT2_FEATURE_COMPAT_EXT_ATTR)
@@ -662,6 +691,7 @@ diskfs_set_translator (struct node *np, const char *name, mach_msg_type_number_t
 	  ext2_debug ("Old translator record found, clear it");
 
 	  /* Clear block for translator going away. */
+	  journal_get_write_access (txn, boffs_block (bptr_offs (di)));
 	  di->i_translator = htole32 (0);
 	  diskfs_node_disknode (np)->info_i_translator = 0;
 	  record_global_poke (di);
@@ -735,6 +765,7 @@ diskfs_set_translator (struct node *np, const char *name, mach_msg_type_number_t
 	      err = diskfs_validate_mode_change (np, newmode);
 	      if (err)
 		{
+		  dino_deref (di);
 		  diskfs_end_catch_exception ();
 		  return err;
 		}
@@ -760,6 +791,7 @@ diskfs_set_translator (struct node *np, const char *name, mach_msg_type_number_t
 	      np->dn_stat.st_mode = newmode;
 	    }
 
+	  journal_get_write_access (txn, boffs_block (bptr_offs (di)));
 	  di->i_translator = htole32 (blkno);
 	  diskfs_node_disknode (np)->info_i_translator = blkno;
 	  record_global_poke (di);
@@ -770,6 +802,7 @@ diskfs_set_translator (struct node *np, const char *name, mach_msg_type_number_t
       else if (!namelen && blkno)
 	{
 	  /* Clear block for translator going away. */
+	  journal_get_write_access (txn, boffs_block (bptr_offs (di)));
 	  di->i_translator = htole32 (0);
 	  diskfs_node_disknode (np)->info_i_translator = 0;
 	  record_global_poke (di);
@@ -795,6 +828,7 @@ diskfs_set_translator (struct node *np, const char *name, mach_msg_type_number_t
 	  memcpy (buf + 2, name, namelen);
 
 	  blkptr = disk_cache_block_ref (blkno);
+	  journal_get_write_access (txn, blkno);
 	  memcpy (blkptr, buf, block_size);
 	  record_global_poke (blkptr);
 

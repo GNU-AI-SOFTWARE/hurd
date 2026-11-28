@@ -18,6 +18,7 @@
    along with this program; if not, write to the Free Software
    Foundation, Inc., 675 Mass Ave, Cambridge, MA 02139, USA. */
 
+#include <hurd/sigpreempt.h>
 #include "ext2fs.h"
 
 #ifdef DONT_CACHE_MEMORY_OBJECTS
@@ -110,22 +111,42 @@ trunc_direct (struct node *node, block_t end, struct free_block_run *fbr)
 
 /* Free any blocks in NODE greater than or equal to END that are rooted in
    the indirect block *P; OFFSET should be the block position that *P
-   corresponds to.  For each block pointer in *P that should be freed,
-   FREE_BLOCK is called with a pointer to the entry for that block, and the
-   index of the entry within *P.  If every block in *P is freed, then *P is
-   set to 0, otherwise it is left alone.  */
+   corresponds to, and SPAN the number of file blocks each entry of *P
+   covers (1 for a single indirect block).  For each block pointer in *P
+   that should be freed, FREE_BLOCK is called with a pointer to the entry
+   for that block, and the index of the entry within *P.  If every block in
+   *P is freed, then *P is set to 0, otherwise it is left alone.  */
 static void
 trunc_indirect (struct node *node, block_t end,
-		block_t *p, block_t offset,
+		block_t *p, block_t offset, block_t span,
 		void (*free_block)(block_t *p, unsigned index),
 		struct free_block_run *fbr)
 {
+  diskfs_transaction_t *txn = journal_thread_transaction ();
+
   if (*p)
     {
       unsigned index;
       int modified = 0, all_freed = 1;
       block_t *ind_bh = (block_t *) disk_cache_block_ref (*p);
-      unsigned first = end < offset ? 0 : end - offset;
+      /* The entry that holds END: it is truncated in part, and the ones
+	 after it are freed.  */
+      unsigned first = end < offset ? 0 : (end - offset) / span;
+
+      /* Reserve the block before the first entry is cleared, if one is:
+	 one whose blocks all lie at or past END.  The kernel can write
+	 the page out at any moment, and with no transaction holding the
+	 block the journal would let the edit go home before the free
+	 commits: a crash then leaves the freed blocks marked in use, with
+	 nothing pointing to them.  A block freed here keeps its
+	 reservation: the free revokes the copy this transaction logs, and
+	 ext2_free_blocks keeps the block busy until the free commits.  */
+      for (index = first; index < addr_per_block; index++)
+	if (ind_bh[index] && offset + index * span >= end)
+	  {
+	    journal_get_write_access (txn, *p);
+	    break;
+	  }
 
       for (index = first; index < addr_per_block; index++)
 	if (ind_bh[index])
@@ -161,7 +182,7 @@ trunc_single_indirect (struct node *node, block_t end,
     {
       free_block_run_free_ptr (fbr, p);
     }
-  trunc_indirect (node, end, p, offset, free_block, fbr);
+  trunc_indirect (node, end, p, offset, 1, free_block, fbr);
 }
 
 static void
@@ -174,7 +195,7 @@ trunc_double_indirect (struct node *node, block_t end,
       block_t entry_offs = offset + (index * addr_per_block);
       trunc_single_indirect (node, end, p, entry_offs, fbr);
     }
-  trunc_indirect (node, end, p, offset, free_block, fbr);
+  trunc_indirect (node, end, p, offset, addr_per_block, free_block, fbr);
 }
 
 static void
@@ -187,7 +208,8 @@ trunc_triple_indirect (struct node *node, block_t end,
       block_t entry_offs = offset + (index * addr_per_block * addr_per_block);
       trunc_double_indirect (node, end, p, entry_offs, fbr);
     }
-  trunc_indirect (node, end, p, offset, free_block, fbr);
+  trunc_indirect (node, end, p, offset, addr_per_block * addr_per_block,
+		  free_block, fbr);
 }
 
 /* ---------------------------------------------------------------- */
@@ -212,7 +234,17 @@ poke_pages (memory_object_t obj, vm_offset_t start, vm_offset_t end)
 	{
 	  vm_address_t poke;
 	  for (poke = addr; poke < addr + len; poke += vm_page_size)
-	    *(volatile int *)poke = *(volatile int *)poke;
+	    {
+	      int word;
+
+	      /* A page whose write fault fails, for instance because
+		 pager_unlock_page found no free block, raises a memory
+		 exception here, and diskfs_catch_exception only covers the
+		 disk image.  Every poked page lies past the new size and is
+		 discarded, so skip it rather than crash.  */
+	      if (hurd_safe_copyin (&word, (void *) poke, sizeof word) == 0)
+		hurd_safe_copyout ((void *) poke, &word, sizeof word);
+	    }
 	  munmap ((caddr_t) addr, len);
 	}
 
@@ -333,11 +365,11 @@ diskfs_truncate (struct node *node, off_t length)
       diskfs_file_update (node, 1);
     }
 
-  ext2_discard_prealloc (node);
-
   force_delayed_copies (node, length);
 
   pthread_rwlock_wrlock (&diskfs_node_disknode (node)->alloc_lock);
+
+  ext2_discard_prealloc (node);
 
   /* Update the size on disk; fsck will finish freeing blocks if necessary
      should we crash. */

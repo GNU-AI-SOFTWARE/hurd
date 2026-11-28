@@ -33,6 +33,8 @@ diskfs_S_io_read (struct protid *cred,
   off_t off = offset;
   char *buf;
   int ourbuf = 0;
+  int atime_deferred = 0;
+  diskfs_transaction_t *txn;
 
   if (!cred)
     return EOPNOTSUPP;
@@ -41,6 +43,9 @@ diskfs_S_io_read (struct protid *cred,
   if (!(cred->po->openstat & O_READ))
     return EBADF;
 
+  /* The atime update below writes the inode.  Take the handle before the
+     node lock so that start never waits while holding it.  */
+  txn = diskfs_journal_start_transaction ();
   pthread_mutex_lock (&np->lock);
 
   iohelp_get_conch (&np->conch);
@@ -50,6 +55,7 @@ diskfs_S_io_read (struct protid *cred,
   if (off < 0)
     {
       pthread_mutex_unlock (&np->lock);
+      diskfs_journal_stop_transaction (txn);
       return EINVAL;
     }
 
@@ -65,6 +71,7 @@ diskfs_S_io_read (struct protid *cred,
       if (buf == MAP_FAILED)
 	{
 	  pthread_mutex_unlock (&np->lock);
+	  diskfs_journal_stop_transaction (txn);
 	  return errno;
 	}
       *data = buf;
@@ -73,6 +80,19 @@ diskfs_S_io_read (struct protid *cred,
     buf = *data;
 
   *datalen = maxread;
+
+  /* The handle is only for the atime update after the copy.  A commit
+     waits for every open handle, so holding it through the copy, which
+     can wait for the disk, would hold every commit, and every RPC waiting
+     for the next transaction, behind it.  Unless the filesystem is
+     synchronous, release it now and leave the atime to the next write of
+     the inode.  */
+  if (txn && !diskfs_synchronous)
+    {
+      diskfs_journal_stop_transaction (txn);
+      txn = NULL;
+      atime_deferred = 1;
+    }
 
   if (maxread == 0)
     err = 0;
@@ -101,7 +121,8 @@ diskfs_S_io_read (struct protid *cred,
     err = _diskfs_rdwr_internal (np, buf, off, datalen, 0,
 				 cred->po->openstat & O_NOATIME);
 
-  diskfs_node_update (np, diskfs_synchronous);	/* atime! */
+  if (!atime_deferred)
+    diskfs_node_update (np, diskfs_synchronous);	/* atime! */
 
   if (offset == -1 && !err)
     cred->po->filepointer += *datalen;
@@ -110,5 +131,6 @@ diskfs_S_io_read (struct protid *cred,
     munmap (buf, maxread);
 
   pthread_mutex_unlock (&np->lock);
+  diskfs_journal_end_transaction (txn, 1, diskfs_synchronous);
   return err;
 }

@@ -221,6 +221,35 @@ S_proc_child (struct proc *parentp,
   if (childp->p_parentset)
     return EBUSY;
 
+  int allocate_exe = 0;
+  if (!childp->exe && parentp->exe)
+    {
+      childp->exe = strdup (parentp->exe);
+      if (!childp->exe)
+	return errno;
+
+      allocate_exe = 1;
+    }
+
+  if (MACH_PORT_VALID (parentp->p_task_namespace))
+    {
+      error_t err = mach_port_mod_refs (mach_task_self (),
+					parentp->p_task_namespace,
+					MACH_PORT_RIGHT_SEND, +1);
+      if (err)
+	{
+	  if (allocate_exe)
+	    {
+	      free (childp->exe);
+	      childp->exe = NULL;
+	    }
+
+	  return err;
+	}
+
+      childp->p_task_namespace = parentp->p_task_namespace;
+    }
+
   mach_port_deallocate (mach_task_self (), childt);
 
   /* Process identification.
@@ -272,15 +301,6 @@ S_proc_child (struct proc *parentp,
     {
       childp->start_code = parentp->start_code;
       childp->end_code = parentp->end_code;
-    }
-  if (! childp->exe && parentp->exe)
-    childp->exe = strdup (parentp->exe);
-
-  if (MACH_PORT_VALID (parentp->p_task_namespace))
-    {
-      mach_port_mod_refs (mach_task_self (), parentp->p_task_namespace,
-			  MACH_PORT_RIGHT_SEND, +1);
-      childp->p_task_namespace = parentp->p_task_namespace;
     }
 
   return 0;
@@ -809,7 +829,10 @@ allocate_proc (task_t task)
 
   err = ports_create_port (proc_class, proc_bucket, sizeof (struct proc), &p);
   if (err)
-    return NULL;
+    {
+      errno = err;
+      return NULL;
+    }
 
   memset (&p->p_pi + 1, 0, sizeof *p - sizeof p->p_pi);
   p->p_task = task;
@@ -1381,19 +1404,44 @@ S_mach_notify_new_task (struct port_info *notify,
   if (! parentp)
     return ESRCH;
 
+  error_t err;
+  int needs_task_dealloc = 0;
   childp = task_find_nocreate (task);
   if (! childp)
     {
-      mach_port_mod_refs (mach_task_self (), task, MACH_PORT_RIGHT_SEND, +1);
+      err = mach_port_mod_refs (mach_task_self (), task,
+				MACH_PORT_RIGHT_SEND, +1);
+      if (err)
+	return err;
+
       childp = new_proc (task);
+      if (! childp)
+	{
+	  err = errno;
+	  mach_port_deallocate (mach_task_self (), task);
+	  return err;
+	}
+
+      needs_task_dealloc = 1;
     }
 
   if (MACH_PORT_VALID (parentp->p_task_namespace))
     {
-      error_t err;
       /* Tasks in a task namespace are not expected to call
 	 proc_child, so we do it on their behalf.  */
-      mach_port_mod_refs (mach_task_self (), task, MACH_PORT_RIGHT_SEND, +1);
+      err = mach_port_mod_refs (mach_task_self (), task,
+				MACH_PORT_RIGHT_SEND, +1);
+      if (err)
+	{
+	  if (needs_task_dealloc)
+	    {
+	      ports_port_deref (childp);
+	      mach_port_deallocate (mach_task_self (), task);
+	    }
+
+	  return err;
+	}
+
       err = S_proc_child (parentp, task);
       assert_perror_backtrace (err);
 

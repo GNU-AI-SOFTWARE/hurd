@@ -151,6 +151,8 @@ create_disk_pager (void)
   upi->type = DISK;
   upi->np = 0;
   pager_bucket = ports_create_bucket ();
+  if (!pager_bucket)
+    error(1, errno, "can't create pager bucket");
   diskfs_start_disk_pager (upi, pager_bucket, 1, 0, store->size, &disk_image);
   disk_image_len = store->size;
   upi->p = diskfs_disk_pager;
@@ -214,8 +216,14 @@ diskfs_get_filemap (struct node *np, vm_prot_t prot)
   
   pthread_spin_unlock (&node2pagelock);
   
-  mach_port_insert_right (mach_task_self (), right, right, 
-			  MACH_MSG_TYPE_MAKE_SEND);
+  error_t err = mach_port_insert_right (mach_task_self (), right, right,
+					MACH_MSG_TYPE_MAKE_SEND);
+  if (err)
+    {
+      mach_port_deallocate (mach_task_self (), right);
+      errno = err;
+      return MACH_PORT_NULL;
+    }
   
   return right;
 }
