@@ -22,13 +22,17 @@
 #include <errno.h>
 #include <error.h>
 #include <fcntl.h>
-#include <mach.h>
-#include <mach/mach4.h>
+#include <mach/std_types.h>
+#include <mach/mach_types.h>
+#include <mach/port.h>
+#include <mach/vm_prot.h>
+#include <mach/mach4.h>	/* vm_region_create_proxy */
 #include <pciaccess.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdarg.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
 #include <version.h>
@@ -98,11 +102,15 @@ struct drm_mode_card_res
   unsigned int min_height, max_height;
 };
 
-#define DRM_IOCTL_VERSION	_IOWR (DRM_IOCTL_BASE, 0x00, struct drm_version)
-#define DRM_IOCTL_GET_UNIQUE	_IOWR (DRM_IOCTL_BASE, 0x01, struct drm_unique)
-#define DRM_IOCTL_GET_CAP	_IOWR (DRM_IOCTL_BASE, 0x0c, struct drm_get_cap)
-#define DRM_IOCTL_SET_CLIENT_CAP _IOW (DRM_IOCTL_BASE, 0x0d, struct drm_set_client_cap)
-#define DRM_IOCTL_MODE_GETRESOURCES _IOWR (DRM_IOCTL_BASE, 0xa0, struct drm_mode_card_res)
+/* Encodage ioctl portable (compatible Linux uapi / Hurd) :
+   (dir<<30)|(size<<16)|(type<<8)|nr, dir: 1=write 2=read 3=read+write.  */
+/* dev_flavor_t est un int signé sur Hurd : on rend la valeur signée.  */
+#define DRM_IOC(dir, nr, size)	((int) ((((unsigned) (dir)) << 30) | (((unsigned) (size)) << 16) | ((unsigned) DRM_IOCTL_BASE << 8) | (unsigned) (nr)))
+#define DRM_IOCTL_VERSION	DRM_IOC (3, 0x00, sizeof (struct drm_version))
+#define DRM_IOCTL_GET_UNIQUE	DRM_IOC (3, 0x01, sizeof (struct drm_unique))
+#define DRM_IOCTL_GET_CAP	DRM_IOC (3, 0x0c, sizeof (struct drm_get_cap))
+#define DRM_IOCTL_SET_CLIENT_CAP DRM_IOC (1, 0x0d, sizeof (struct drm_set_client_cap))
+#define DRM_IOCTL_MODE_GETRESOURCES DRM_IOC (3, 0xa0, sizeof (struct drm_mode_card_res))
 
 #define DRM_CAP_DUMB_BUFFER	0x1
 
@@ -168,7 +176,28 @@ struct intel_gpu
 static struct intel_gpu gpu;
 static pthread_once_t gpu_init_once = PTHREAD_ONCE_INIT;
 
+/* Options de filtrage PCI (par défaut : GPU Intel).  */
+static unsigned long opt_vendor_id = INTEL_VENDOR_ID;
+static unsigned long opt_device_class = PCI_CLASS_DISPLAY;
+
 mach_port_t bootstrap_resume_task = MACH_PORT_NULL;
+
+/* Log simple dans un fichier (le stderr du translator n'est pas redirectible).  */
+static void
+dlog (const char *fmt, ...)
+{
+  int fd = open ("/root/drm-intel.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+  if (fd < 0)
+    return;
+  char buf[256];
+  va_list ap;
+  va_start (ap, fmt);
+  int n = vsnprintf (buf, sizeof buf, fmt, ap);
+  va_end (ap);
+  if (n > 0)
+    write (fd, buf, n);
+  close (fd);
+}
 
 /* ---- Initialisation matérielle : scan PCI, claim, mapping des BARs ---- */
 
@@ -181,12 +210,14 @@ intel_gpu_hw_init (void)
   uint32_t class_rev;
   int found = 0;
 
+  dlog ("hw_init: pci_system_init...\n");
   err = pci_system_init ();
   if (err)
     {
-      fprintf (stderr, "drm-intel: pci_system_init failed: %s\n", strerror (err));
+      dlog ("pci_system_init failed: %s\n", strerror (err));
       return;
     }
+  dlog ("hw_init: pci_system_init OK\n");
 
   /* Cherche le premier contrôleur d'affichage Intel.  */
   {
@@ -194,17 +225,20 @@ intel_gpu_hw_init (void)
     struct pci_device_iterator *iter;
 
     memset (&match, 0, sizeof match);
-    match.vendor_id = INTEL_VENDOR_ID;
+    match.vendor_id = opt_vendor_id;
     match.device_id = PCI_MATCH_ANY;
     match.subvendor_id = PCI_MATCH_ANY;
     match.subdevice_id = PCI_MATCH_ANY;
-    match.device_class = PCI_CLASS_DISPLAY << 8;	/* 0x030000 */
+    match.device_class = opt_device_class << 16;	/* ex: 0x030000 */
     match.device_class_mask = 0xff0000;
 
     iter = pci_id_match_iterator_create (&match);
+    dlog ("hw_init: iterator=%p\n", iter);
     if (iter)
       while ((dev = pci_device_next (iter)) != NULL)
 	{
+	  dlog ("hw_init: dev %04x:%02x:%02x.%x\n", dev->domain, dev->bus,
+		dev->dev, dev->func);
 	  pci_device_cfg_read_u16 (dev, &vendor, PCI_CONFIG_VENDOR_ID);
 	  pci_device_cfg_read_u32 (dev, &class_rev, PCI_CONFIG_CLASS_REV);
 	  pci_device_cfg_read_u16 (dev, &gpu.devid, PCI_CONFIG_DEVICE_ID);
@@ -214,11 +248,12 @@ intel_gpu_hw_init (void)
 	}
     if (iter)
       pci_iterator_destroy (iter);
+    dlog ("hw_init: found=%d\n", found);
   }
 
   if (!found)
     {
-      fprintf (stderr, "drm-intel: aucun GPU Intel (8086:03xx) trouvé\n");
+      dlog ("aucun GPU PCI trouve\n");
       return;
     }
 
@@ -237,7 +272,7 @@ intel_gpu_hw_init (void)
 				  gpu.mmio_size,
 				  PCI_DEV_MAP_FLAG_WRITABLE, &gpu.mmio);
       if (err)
-	fprintf (stderr, "drm-intel: map BAR0 (MMIO) failed: %s\n", strerror (err));
+	dlog ("map BAR0 failed: %s\n", strerror (err));
     }
 
   if (dev->regions[2].is_IO == 0 && dev->regions[2].base_addr != 0)
@@ -249,29 +284,39 @@ intel_gpu_hw_init (void)
 				  PCI_DEV_MAP_FLAG_WRITABLE, &gpu.fb);
       if (err)
 	{
-	  fprintf (stderr, "drm-intel: map BAR2 (aperture) failed: %s\n",
-		   strerror (err));
+	  dlog ("map BAR2 failed: %s\n", strerror (err));
 	  gpu.fb = NULL;
 	  gpu.fb_size = 0;
 	}
     }
 
-  fprintf (stderr, "drm-intel: GPU Intel trouvé: %s devid=0x%04x "
-	   "MMIO=%p+%#lx FB=%p+%#lx\n",
-	   gpu.unique, gpu.devid, gpu.mmio, (unsigned long) gpu.mmio_size,
-	   gpu.fb, (unsigned long) gpu.fb_size);
+  dlog ("GPU trouve: %s devid=0x%04x MMIO=%p+%#lx FB=%p+%#lx\n",
+	gpu.unique, gpu.devid, gpu.mmio, (unsigned long) gpu.mmio_size,
+	gpu.fb, (unsigned long) gpu.fb_size);
 }
 
 /* ---- Opérations du device char /dev/drm/card0 ---- */
+
+static struct machdev_device_emulation_ops intel_emul_ops;
 
 static io_return_t
 intel_open (mach_port_t memobj, mach_msg_type_name_t memobj_name,
 	    dev_mode_t mode, const char *name, device_t *dev,
 	    mach_msg_type_name_t *dev_type)
 {
-  *dev_type = MACH_MSG_TYPE_COPY_SEND;
-  *dev = MACH_PORT_NULL;
-  return machdev_create_device_port (sizeof (struct mach_device), dev);
+  dlog ("open mode=%d\n", mode);
+  struct mach_device *d = NULL;
+  error_t err = machdev_create_device_port (sizeof *d, &d);
+  dlog ("open: create err=%d d=%p\n", err, d);
+  if (!err)
+    {
+      d->dev.emul_ops = &intel_emul_ops;
+      d->dev.emul_data = NULL;
+      *dev = ports_get_right (d);
+      *dev_type = MACH_MSG_TYPE_COPY_SEND;
+    }
+  dlog ("open: done dev=%u\n", *dev);
+  return err;
 }
 
 static io_return_t
@@ -390,7 +435,17 @@ intel_get_status (void *obj, dev_flavor_t flavor, dev_status_t status,
 	return 0;
       }
     default:
-      return D_INVALID_OPERATION;
+      dlog ("get_status flavor=0x%lx\n", (unsigned long) flavor);
+      {
+	struct drm_version *v = (struct drm_version *) status;
+	static const char name[] = "i915";
+	v->version_major = 1; v->version_minor = 6; v->version_patchlevel = 0;
+	v->name_len = sizeof name; v->name = (char *) name;
+	v->date_len = 0; v->date = (char *) "";
+	v->desc_len = 0; v->desc = (char *) "";
+	*len = sizeof *v;
+	return 0;
+      }
     }
 }
 
@@ -455,6 +510,8 @@ static const struct argp_option options[] = {
   {"host-priv-port",   'h', "PORT", 0, "Host private port PORT"},
   {"device-master-port", 'd', "PORT", 0, "Device master port PORT"},
   {"next-task",        'N', "TASK", 0, "Next bootstrap task TASK"},
+  {"vendor-id",        'v', "ID",   0, "PCI vendor ID to claim (default 0x8086 Intel)"},
+  {"device-class",     'c', "CLASS", 0, "PCI base class to claim (default 0x03 display)"},
   {0}
 };
 
@@ -467,6 +524,8 @@ parse_opt (int key, char *arg, struct argp_state *state)
     case 'h': values->host_priv = atoi (arg); break;
     case 'd': values->dev_master = atoi (arg); break;
     case 'N': values->next_task = atoi (arg); break;
+    case 'v': opt_vendor_id = strtoul (arg, NULL, 0); break;
+    case 'c': opt_device_class = strtoul (arg, NULL, 0); break;
     case ARGP_KEY_INIT:
       state->child_inputs[0] = state->input;
       values = malloc (sizeof *values);
@@ -540,6 +599,7 @@ main (int argc, char **argv)
 
   machdev_register (&intel_emul_ops);
   machdev_device_init ();
+  pthread_once (&gpu_init_once, intel_gpu_hw_init);
 
   err = pthread_create (&t, NULL, drm_intel_server_loop, NULL);
   if (err)
