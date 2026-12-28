@@ -1,0 +1,3 @@
+scheme@(guile-user) [6]> (display (let ((x  2))  (* x 2) "\n"))                                                                                                                                                          
+                                                                                                                                                                                                                         
+scheme@(guile-user) [6]>
