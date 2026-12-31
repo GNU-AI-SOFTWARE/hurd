@@ -61,10 +61,15 @@ main (int argc, char **argv)
       /* Child: exec the session bus daemon on a filesystem socket.
 	 dbus-daemon on Hurd must be built with the credentials patch
 	 (peer credentials come from the sender's auth port passed by
-	 pflocal via SCM_RIGHTS, not from SO_PEERCRED).  */
+	 pflocal via SCM_RIGHTS, not from SO_PEERCRED).  The address
+	 must be a single argv element: "--address=unix:path=<socket>".  */
+      char *addr = malloc (strlen ("--address=unix:path=") + strlen (socket) + 1);
+      if (!addr)
+	_exit (127);
+      sprintf (addr, "--address=unix:path=%s", socket);
       execlp ("dbus-daemon", "dbus-daemon",
 	      "--session", "--fork",
-	      "--address=unix:path=", socket,
+	      addr,
 	      (char *) NULL);
       perror ("exec dbus-daemon");
       _exit (127);

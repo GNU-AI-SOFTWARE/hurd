@@ -198,18 +198,20 @@ diskfs_journal_end_transaction (diskfs_transaction_t *txn,
    hand-over is reported like any other hard error and not
    undone: the caller's transaction stops without
    committing, but bytes already written into the live
-   mapping are not rolled back.  The result is seeded at EIO
-   and tested explicitly, so a hurd_catch_signal that returns
-   operate's result cannot turn a real hard error (ENOSPC,
-   say) into EIO.  Stores the result in ERR.  */
+   mapping are not rolled back.  A completed flag tells a
+   genuine fault (CALL never returned) apart from a real
+   hard error returned by CALL (ENOSPC, or even EIO from a
+   nested operation), so the latter is never misclassified
+   as a caught fault.  Stores the result in ERR.  */
 #define diskfs_catch_hard(err, call, dp, ds)				\
   do {									\
-    error_t herr_ = EIO;						\
-    int caught_ = 0;							\
+    error_t herr_ = 0;							\
+    int completed_ = 0;							\
     error_t operate_ (struct hurd_signal_preemptor *pe)			\
       {									\
 	(void) pe;							\
 	herr_ = (call);							\
+	completed_ = 1;							\
 	return herr_;							\
       }									\
     sigset_t mask_;							\
@@ -217,12 +219,9 @@ diskfs_journal_end_transaction (diskfs_transaction_t *txn,
     sigaddset (&mask_, SIGSEGV);					\
     sigaddset (&mask_, SIGBUS);						\
     err = hurd_catch_signal (mask_, 0, ~0UL, &operate_, SIG_ERR);	\
-    if (err && herr_ == EIO)						\
-      caught_ = 1;							\
-    else if (err && herr_ != EIO)					\
-      err = 0;								\
-    if (caught_)							\
+    if (!completed_)							\
       {									\
+	/* Faulted mid-edit: fail the operation with EIO.  */		\
 	diskfs_journal_abandon_dirblock ();				\
 	diskfs_drop_dirstat (dp, ds);					\
 	err = EIO;							\
