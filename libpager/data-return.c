@@ -50,6 +50,10 @@ pager_write_keeps_page (void)
 /* Worker function used by _pager_S_memory_object_data_return.  Its
    arguments match that handler; INITIALIZING is left from the
    historical data_initialize path, which libpager no longer has.  */
+
+/* Cap on a single data-return writeback batch (8 MiB = 2048 pages):
+   length is client-controlled and must never reach an alloca.  */
+#define PAGER_MAX_IO (8 * 1024 * 1024)
 kern_return_t
 _pager_do_write_request (struct pager *p,
 			 mach_port_t control,
@@ -62,13 +66,13 @@ _pager_do_write_request (struct pager *p,
 {
   short *pm_entries;
   int npages, i;
-  char *notified;
-  error_t *pagerrs;
+  char *notified = NULL;
+  error_t *pagerrs = NULL;
+  unsigned char *omit = NULL;
   struct lock_request *lr;
   struct lock_list {struct lock_request *lr;
 		    struct lock_list *next;} *lock_list, *ll;
   int wakeup;
-  unsigned omitdata = 0;
 
   if (!p
       || p->port.class != _pager_class)
@@ -105,10 +109,34 @@ _pager_do_write_request (struct pager *p,
       release_data_mapping (data, length);
       goto release_out;
     }
+  /* length and offset come from the RPC message and are
+     client-controlled.  Reject absurd or overflowing requests
+     before any allocation: the worker stacks are small
+     (WORKER_STACK_SIZE), so an unbounded alloca would kill the
+     default pager and stall every memory object on the system.
+     PAGER_MAX_IO caps the writeback batch at 8 MiB.  */
+  if (length == 0
+      || length > PAGER_MAX_IO
+      || offset > (vm_offset_t) -1 - length)
+    {
+      release_data_mapping (data, length);
+      goto release_out;
+    }
   npages = length / __vm_page_size;
-  pagerrs = alloca (npages * sizeof (error_t));
-
-  notified = alloca (npages * (sizeof *notified));
+  pagerrs = malloc (npages * sizeof (error_t));
+  notified = malloc (npages * sizeof *notified);
+  omit = malloc (npages);
+  if (!pagerrs || !notified || !omit)
+    {
+      free (pagerrs);
+      free (notified);
+      free (omit);
+      pagerrs = NULL;
+      notified = NULL;
+      omit = NULL;
+      release_data_mapping (data, length);
+      goto release_out;
+    }
 #ifndef NDEBUG
   memset (notified, -1, npages * (sizeof *notified));
 #endif
@@ -155,11 +183,10 @@ _pager_do_write_request (struct pager *p,
   /* Mark these pages as being paged out.  */
   if (initializing)
     {
-      assert_backtrace (npages < 32);
       for (i = 0; i < npages; i++)
 	{
 	  if (pm_entries[i] & PM_INIT)
-	    omitdata |= 1U << i;
+	    omit[i] = 1;
 	  else
 	    pm_entries[i] |= PM_PAGINGOUT | PM_INIT;
 	}
@@ -192,15 +219,15 @@ _pager_do_write_request (struct pager *p,
   int i_page = 0;
   while (i_page < npages)
     {
-      if (omitdata & (1U << i_page))
+      if (omit[i_page])
 	{
 	  i_page++;
 	  continue;
 	}
 
-      /* Find maximal contiguous run [i_page, j_page) with no omitdata.  */
+      /* Find maximal contiguous run [i_page, j_page) with no omitted pages.  */
       int j_page = i_page + 1;
-      while (j_page < npages && ! (omitdata & (1U << j_page)))
+      while (j_page < npages && ! omit[j_page])
 	j_page++;
 
       vm_offset_t run_off = offset + (vm_page_size * i_page);
@@ -247,7 +274,7 @@ _pager_do_write_request (struct pager *p,
   wakeup = 0;
   for (i = 0; i < npages; i++)
     {
-      if (omitdata & (1U << i))
+      if (omit[i])
 	{
 	  /* This page's data is discarded; its OOL mapping is still
 	     ours to release.  */
@@ -310,7 +337,7 @@ _pager_do_write_request (struct pager *p,
 	{
 	  vm_offset_t page_off = offset + i * vm_page_size;
 
-	  if (pagerrs[i] && !(omitdata & (1U << i))
+	  if (pagerrs[i] && ! omit[i])
 	      && page_off >= lr->start && page_off < lr->end)
 	    {
 	      switch (pagerrs[i])
@@ -374,10 +401,16 @@ _pager_do_write_request (struct pager *p,
   _pager_allow_termination (p);
   pthread_mutex_unlock (&p->interlock);
 
+  free (pagerrs);
+  free (notified);
+  free (omit);
   return 0;
 
  release_out:
   pthread_mutex_unlock (&p->interlock);
+  free (pagerrs);
+  free (notified);
+  free (omit);
   return 0;
 }
 

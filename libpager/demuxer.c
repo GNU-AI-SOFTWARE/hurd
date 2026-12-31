@@ -108,7 +108,7 @@ struct pager_requests
    them puts them out of order, so this is long: it is there for a receiver
    which never comes back (the reason why there are several) and for a
    message which never gets to the demultiplexer.  */
-#define TURN_WAIT_SEC 120
+#define TURN_WAIT_SEC 10
 
 /* Wait until the messages before SEQNO on P's port are queued.  The kernel
    numbers a port's messages in the order in which it gives them out.

@@ -28,6 +28,7 @@
 #include <device/net_status.h>
 #include <netinet/in.h>
 #include <string.h>
+#include <stddef.h>
 #include <error.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -236,7 +237,15 @@ ethernet_print_stats (struct ether_device *edev)
 		  edev->tx_hist[3]);
   if (len <= 0)
     return;
-  fd = open ("/tmp/pfinet-stats", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  /* snprintf returns the would-be length: clamp it so a long
+     dev->name cannot make write() read past buf.  */
+  if ((size_t) len >= sizeof buf)
+    len = sizeof buf - 1;
+  /* Predictable path in world-writable /tmp: O_NOFOLLOW refuses a
+     pre-created symlink (root must not clobber an arbitrary file
+     through it) and 0600 keeps the counters private.  */
+  fd = open ("/tmp/pfinet-stats",
+	     O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
   if (fd < 0)
     return;
   if (write (fd, buf, len) < 0)
@@ -257,6 +266,22 @@ ethernet_demuxer (mach_msg_header_t *inp,
 
   if (inp->msgh_id != NET_RCV_MSG_ID)
     return 0;
+
+  /* Validate the frame descriptor before touching the payload:
+     msgt_number and msgh_size are client-controlled; without these
+     checks a forged message makes the memcpy below read past the Mach
+     message buffer, and an underflowed datalen panics in skb_put.  */
+  if (inp->msgh_size < offsetof (struct net_rcv_msg, packet)
+      || msg->packet_type.msgt_number < sizeof (struct packet_header) + ETH_HLEN
+      || msg->packet_type.msgt_number > 18432 /* jumbo frame cap */
+      || inp->msgh_size - offsetof (struct net_rcv_msg, packet)
+	 < msg->packet_type.msgt_number
+      || inp->msgh_size - offsetof (struct net_rcv_msg, header) < ETH_HLEN)
+    {
+      if (inp->msgh_remote_port != MACH_PORT_NULL)
+	mach_port_deallocate (mach_task_self (), inp->msgh_remote_port);
+      return 1;
+    }
 
   if (MACH_MSGH_BITS_LOCAL (inp->msgh_bits) ==
       MACH_MSG_TYPE_PROTECTED_PAYLOAD)
