@@ -1,1 +1,0 @@
-/tmp/hurd-inc-x86_64/libc-symbols.h

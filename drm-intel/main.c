@@ -186,7 +186,10 @@ mach_port_t bootstrap_resume_task = MACH_PORT_NULL;
 static void
 dlog (const char *fmt, ...)
 {
-  int fd = open ("/root/drm-intel.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+  const char *path = getenv ("DRM_INTEL_LOG");
+  if (!path || !*path)
+    path = "/root/drm-intel.log";
+  int fd = open (path, O_WRONLY | O_CREAT | O_APPEND, 0644);
   if (fd < 0)
     return;
   char buf[256];
@@ -194,6 +197,12 @@ dlog (const char *fmt, ...)
   va_start (ap, fmt);
   int n = vsnprintf (buf, sizeof buf, fmt, ap);
   va_end (ap);
+  /* vsnprintf returns the would-be length: clamp to what buf actually
+     holds so write() never reads past the end of buf.  */
+  if (n < 0)
+    n = 0;
+  if (n > (int) sizeof buf - 1)
+    n = sizeof buf - 1;
   if (n > 0)
     write (fd, buf, n);
   close (fd);
@@ -308,6 +317,7 @@ intel_open (mach_port_t memobj, mach_msg_type_name_t memobj_name,
   struct mach_device *d = NULL;
   error_t err = machdev_create_device_port (sizeof *d, &d);
   dlog ("open: create err=%d d=%p\n", err, d);
+  *dev = MACH_PORT_NULL;	/* guard: *dev is read below even on error */
   if (!err)
     {
       d->dev.emul_ops = &intel_emul_ops;
@@ -368,24 +378,68 @@ intel_get_status (void *obj, dev_flavor_t flavor, dev_status_t status,
 	static const char name[] = "i915";
 	static const char date[] = __DATE__;
 	static const char desc[] = "Intel GPU (Hurd drm-intel)";
+	/* The status buffer is copied out to the client, so the strings
+	   must live inside the payload, not in server memory.  */
+	char *p = (char *) (v + 1);
+	size_t room = *len;
+
+	if (room < sizeof *v)
+	  {
+	    *len = 0;
+	    return D_INVALID_OPERATION;
+	  }
+	room -= sizeof *v;
+
 	v->version_major = 1;
 	v->version_minor = 6;
 	v->version_patchlevel = 0;
+
 	v->name_len = sizeof name;
-	v->name = (char *) name;
+	if (v->name_len > room)
+	  v->name_len = room;
+	memcpy (p, name, v->name_len);
+	v->name = p;
+	p += v->name_len;
+	room -= v->name_len;
+
 	v->date_len = sizeof date;
-	v->date = (char *) date;
+	if (v->date_len > room)
+	  v->date_len = room;
+	memcpy (p, date, v->date_len);
+	v->date = p;
+	p += v->date_len;
+	room -= v->date_len;
+
 	v->desc_len = sizeof desc;
-	v->desc = (char *) desc;
-	*len = sizeof *v;
+	if (v->desc_len > room)
+	  v->desc_len = room;
+	memcpy (p, desc, v->desc_len);
+	v->desc = p;
+
+	*len = sizeof *v + v->name_len + v->date_len + v->desc_len;
 	return 0;
       }
     case DRM_IOCTL_GET_UNIQUE:
       {
 	struct drm_unique *u = (struct drm_unique *) status;
-	u->unique_len = strlen (gpu.unique) + 1;
-	u->unique = gpu.unique;
-	*len = sizeof *u;
+	size_t ulen = strlen (gpu.unique) + 1;
+	/* Same as above: copy the unique string into the payload.  */
+	char *p = (char *) (u + 1);
+	size_t room = *len;
+
+	if (room < sizeof *u)
+	  {
+	    *len = 0;
+	    return D_INVALID_OPERATION;
+	  }
+	room -= sizeof *u;
+
+	if (ulen > room)
+	  ulen = room;
+	memcpy (p, gpu.unique, ulen);
+	u->unique_len = ulen;
+	u->unique = p;
+	*len = sizeof *u + ulen;
 	return 0;
       }
     case DRM_IOCTL_GET_CAP:
@@ -435,17 +489,11 @@ intel_get_status (void *obj, dev_flavor_t flavor, dev_status_t status,
 	return 0;
       }
     default:
+      /* Unknown flavor: write nothing (respect the incoming *len count)
+	 and report the operation as invalid.  */
       dlog ("get_status flavor=0x%lx\n", (unsigned long) flavor);
-      {
-	struct drm_version *v = (struct drm_version *) status;
-	static const char name[] = "i915";
-	v->version_major = 1; v->version_minor = 6; v->version_patchlevel = 0;
-	v->name_len = sizeof name; v->name = (char *) name;
-	v->date_len = 0; v->date = (char *) "";
-	v->desc_len = 0; v->desc = (char *) "";
-	*len = sizeof *v;
-	return 0;
-      }
+      *len = 0;
+      return D_INVALID_OPERATION;
     }
 }
 

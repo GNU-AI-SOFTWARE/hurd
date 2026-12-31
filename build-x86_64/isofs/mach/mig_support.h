@@ -1,1 +1,0 @@
-/tmp/hurd-inc-x86_64/mach/mig_support.h
