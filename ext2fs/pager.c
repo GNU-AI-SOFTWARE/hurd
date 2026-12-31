@@ -24,6 +24,8 @@
 #include <error.h>
 #include <inttypes.h>
 #include <hurd/store.h>
+#include <mach.h>
+#include <mach/gnumach.h>
 #include "ext2fs.h"
 #include "journal.h"
 
@@ -41,7 +43,18 @@ struct port_bucket *file_pager_bucket;
    worker threads can be inhibited and resumed.  */
 struct pager_requests *file_pager_requests;
 
-pthread_spinlock_t node_to_page_lock = PTHREAD_SPINLOCK_INITIALIZER;
+/* Guards disknode->pager publication.  A mutex, not a spinlock:
+   diskfs_get_filemap creates the pager (allocation, port creation)
+   under it on first mapping, so holders can block; spinners would
+   burn a CPU meanwhile.  All other sites are ref-and-release.
+
+   Lock order: node_to_page_lock -> libports _ports_lock.  Both
+   nesting sites go this way (create in diskfs_get_filemap,
+   deref_weak in pager_dropweak, which can complete a deallocate);
+   no path takes _ports_lock then node_to_page_lock.  Keep it that
+   way: with both sides blocking mutexes, an inversion deadlocks
+   where the old spinlock merely livelocked. */
+pthread_mutex_t node_to_page_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static int disk_cache_initialized;
 
@@ -52,9 +65,11 @@ static int disk_cache_initialized;
 #define MAY_CACHE 1
 #endif
 
-#define STATS
-
-#ifdef STATS
+/* Pager transfer counters, off by default: each increment takes a
+   spinlock on the pager hot path, and nothing reads the counters.
+   Define EXT2FS_PAGER_STATS (e.g. CFLAGS=-DEXT2FS_PAGER_STATS) to
+   enable them for debugging. */
+#ifdef EXT2FS_PAGER_STATS
 struct ext2fs_pager_stats
 {
   pthread_spinlock_t lock;
@@ -81,9 +96,9 @@ do { pthread_spin_lock (&ext2s_pager_stats.lock);			      \
      ext2s_pager_stats.field++;						      \
      pthread_spin_unlock (&ext2s_pager_stats.lock); } while (0)
 
-#else /* !STATS */
-#define STAT_INC(field) /* nop */0
-#endif /* STATS */
+#else /* !EXT2FS_PAGER_STATS */
+#define STAT_INC(field) do { } while (0)
+#endif /* EXT2FS_PAGER_STATS */
 
 #ifndef EXT2_BULK_MAX_BLOCKS
 #define EXT2_BULK_MAX_BLOCKS 128
@@ -91,53 +106,65 @@ do { pthread_spin_lock (&ext2s_pager_stats.lock);			      \
 
 static void
 disk_cache_info_free_push (struct disk_cache_info *p);
+static void disk_cache_info_deferred_promote (void);
 
 #define FREE_PAGE_BUFS 24
+
+/* Pool of single-page buffers for fragmented pageins/pageouts.  The
+   pool is a stack of pages: handing out pops the head, freeing pushes
+   the page back.  Pages are refilled an arena at a time; the arena
+   allocation itself is kept in the stack, so a freed page is reused
+   without an mmap/munmap pair (the old code unmapped every freed
+   page, paying two VM ops per fragmented transfer and fragmenting
+   each arena).  The next pointer lives in the first word of the page
+   itself, which is dead while the page is pooled. */
+static pthread_mutex_t free_page_bufs_lock = PTHREAD_MUTEX_INITIALIZER;
+static void *free_page_bufs;
 
 /* Returns a single page page-aligned buffer.  */
 static void *
 get_page_buf (void)
 {
-  static pthread_mutex_t free_page_bufs_lock = PTHREAD_MUTEX_INITIALIZER;
-  static void *free_page_bufs;
-  static int num_free_page_bufs;
   void *buf;
 
   pthread_mutex_lock (&free_page_bufs_lock);
-  if (num_free_page_bufs > 0)
-    {
-      buf = free_page_bufs;
-      num_free_page_bufs --;
-      if (num_free_page_bufs > 0)
-	free_page_bufs += vm_page_size;
-#ifndef NDEBUG
-      else
-	free_page_bufs = 0;
-#endif /* ! NDEBUG */
-    }
-  else
-    {
-      assert_backtrace (free_page_bufs == 0);
-      buf = mmap (0, vm_page_size * FREE_PAGE_BUFS,
-		  PROT_READ|PROT_WRITE, MAP_ANON, 0, 0);
-      if (buf == MAP_FAILED)
-	buf = 0;
-      else
-	{
-	  free_page_bufs = buf + vm_page_size;
-	  num_free_page_bufs = FREE_PAGE_BUFS - 1;
-	}
-    }
-
+  buf = free_page_bufs;
+  if (buf)
+    free_page_bufs = *(void **) buf;
   pthread_mutex_unlock (&free_page_bufs_lock);
+
+  if (buf)
+    return buf;
+
+  /* Refill: one arena, pushed as a stack, first page handed out. */
+  buf = mmap (0, vm_page_size * FREE_PAGE_BUFS,
+	      PROT_READ|PROT_WRITE, MAP_ANON, 0, 0);
+  if (buf == MAP_FAILED)
+    return 0;
+
+  pthread_mutex_lock (&free_page_bufs_lock);
+  for (int i = 1; i < FREE_PAGE_BUFS; i++)
+    {
+      void **slot = (void **) ((char *) buf + i * vm_page_size);
+      *slot = free_page_bufs;
+      free_page_bufs = slot;
+    }
+  pthread_mutex_unlock (&free_page_bufs_lock);
+
   return buf;
 }
 
-/* Frees a block returned by get_page_buf.  */
+/* Frees a block returned by get_page_buf: back onto the pool stack,
+   so it is reused without a VM round-trip. */
 static inline void
 free_page_buf (void *buf)
 {
-  munmap (buf, vm_page_size);
+  if (!buf)
+    return;
+  pthread_mutex_lock (&free_page_bufs_lock);
+  *(void **) buf = free_page_bufs;
+  free_page_bufs = buf;
+  pthread_mutex_unlock (&free_page_bufs_lock);
 }
 
 /* Find the location on disk of page OFFSET in NODE.  Return the disk block
@@ -314,14 +341,20 @@ struct pending_blocks
   int disk_cache;
 };
 
-/* Write the any pending blocks in PB.  */
+/* Write any pending blocks in PB.  If WROTE is non-NULL, store there
+   the number of bytes the store actually accepted, so a failed run
+   reports only its completed prefix.  */
 static error_t
-pending_blocks_write (struct pending_blocks *pb)
+pending_blocks_write (struct pending_blocks *pb, size_t *wrote)
 {
+  if (wrote)
+    *wrote = 0;
+
   if (pb->num > 0)
     {
       error_t err;
-      size_t length = pb->num << log2_block_size, amount;
+      size_t length = pb->num << log2_block_size;
+      size_t amount = 0;
 
       ext2_debug ("writing block %u[%ld]", pb->block, pb->num);
 
@@ -329,6 +362,8 @@ pending_blocks_write (struct pending_blocks *pb)
 	/* Put what we're going to write into a page-aligned buffer.  */
 	{
 	  void *page_buf = get_page_buf ();
+	  if (!page_buf)
+	    return ENOMEM;
 	  memcpy ((void *)page_buf, pb->buf + pb->offs, length);
 	  err = journal_store_write (pb->block, length, page_buf, &amount,
 				     pb->disk_cache);
@@ -338,6 +373,10 @@ pending_blocks_write (struct pending_blocks *pb)
 	err = journal_store_write (pb->block, length, pb->buf, &amount,
 				   pb->disk_cache);
 
+      if (amount > length)
+	amount = length;
+      if (wrote)
+	*wrote = amount;
       if (err)
 	return err;
       else if (amount != length)
@@ -365,7 +404,7 @@ pending_blocks_init (struct pending_blocks *pb, void *buf, int disk_cache)
 static error_t
 pending_blocks_skip (struct pending_blocks *pb)
 {
-  error_t err = pending_blocks_write (pb);
+  error_t err = pending_blocks_write (pb, NULL);
   pb->offs += block_size;
   return err;
 }
@@ -377,7 +416,7 @@ pending_blocks_add (struct pending_blocks *pb, block_t block)
 {
   if (block != pb->block + pb->num)
     {
-      error_t err = pending_blocks_write (pb);
+      error_t err = pending_blocks_write (pb, NULL);
       if (err)
 	return err;
       pb->block = block;
@@ -434,6 +473,7 @@ file_pager_write_pages (struct node *node,
       vm_size_t blocks_built = 0;
       block_t prev = 0;
       block_t blk = 0;
+      int add_flushed = 0;
 
       pending_blocks_init (&pb, (void *) (buf + done), 0);
 
@@ -469,6 +509,7 @@ file_pager_write_pages (struct node *node,
 	  if (ferr)
 	    {
 	      err = ferr;
+	      add_flushed = 1;
 	      break;
 	    }
 
@@ -481,14 +522,24 @@ file_pager_write_pages (struct node *node,
 	}
 
       /* Flush exactly one coalesced run; even if the loop broke early,
-         we may have a valid prefix to push.  */
-      error_t werr = pending_blocks_write (&pb);
-      if (!err)
-	err = werr;
+         we may have a valid prefix to push.  If pending_blocks_add
+         already tried and failed to flush on a discontinuity, do not
+         retry the same blocks here.  */
+      vm_size_t run_written = 0;
+      if (!add_flushed)
+	{
+	  error_t werr = pending_blocks_write (&pb, &run_written);
+	  if (!err)
+	    err = werr;
+	}
 
       pthread_rwlock_unlock (lock);
-      /* Advance only by what we actually enumerated and flushed.  */
-      done += built;
+      /* Advance only by the bytes the store actually accepted.  A
+	 failed bulk write must not report its pages as written.  */
+      if (run_written > built)
+	run_written = built;
+      run_written -= run_written % vm_page_size;
+      done += run_written;
 
       /* Stop on error. */
       if (err)
@@ -563,13 +614,15 @@ file_pager_write_page (struct node *node, vm_offset_t offset, void *buf)
 	break;
       /* pager_unlock_page etc. have allocated it */
       assert_backtrace (block);
-      pending_blocks_add (&pb, block);
+      err = pending_blocks_add (&pb, block);
+      if (err)
+	break;
       offset += block_size;
       left -= block_size;
     }
 
   if (!err)
-    pending_blocks_write (&pb);
+    err = pending_blocks_write (&pb, NULL);
 
   pthread_rwlock_unlock (&diskfs_node_disknode (node)->alloc_lock);
 
@@ -636,6 +689,54 @@ disk_pager_write_page (vm_offset_t page, void *buf)
   if (offset + vm_page_size > dev_end)
     length = dev_end - offset;
 
+  /* The kernel copies a page it only cleans (a sync) before it asks
+     us to write it, and clears the original's dirty bit then.  An edit
+     made between the copy and this callback therefore never reaches
+     the copy, yet writing the copy home overwrites the edit: a deleted
+     inode's dtime staged just before a sync is lost this way, while
+     its bitmap bit is still cleared, so e2fsck reports a zero-dtime
+     deleted inode.  The disk cache page is the live one, so when the
+     kernel keeps its copy resident write that instead: it is at least
+     as new as the delivered copy.  An evicting writeback delivers the
+     page itself, and stays as it is.  With a journal, do not
+     substitute: journal_store_write's hazard check decides per block
+     whether the delivered copy may replace the transaction shadow,
+     and feeding it live bytes would sweep an edit into a transaction
+     that never reserved it.  (block_size == vm_page_size is enforced
+     by disk_cache_init, so one slot is exactly this page.) */
+  if (pager_write_keeps_page () && !ext2_journal)
+    {
+      /* Pin via disk_cache_block_ref_mapped: it returns NULL while
+   the slot is being re-associated (DC_UNTOUCHED), so the
+   ref/deref pairing below can never trip _disk_cache_block_deref's
+   !DC_UNTOUCHED assert, and the returned pointer is by
+   construction still this block's slot.  Without a pin the slot
+   could be re-associated to another block across the copy. */
+      char *live = disk_cache_block_ref_mapped (boffs_block (offset));
+
+      if (live && live == (char *) disk_cache + (index << log2_block_size))
+	{
+	  vm_page_data_t live_copy;
+
+	  /* Read without faulting: this worker would have to service
+	     the data_request for its own evicted disk-cache page.  If
+	     the page is unavailable, the delivered snapshot is newer
+	     than any edit that could have faulted the page in.  */
+	  if (vm_page_read_if_present (mach_task_self (),
+				       (vm_address_t) live,
+				       live_copy) == KERN_SUCCESS)
+	    {
+	      size_t live_len = length < vm_page_size ? length : vm_page_size;
+
+	      if (memcmp (buf, live_copy, live_len) != 0)
+		memcpy (buf, live_copy, live_len);
+	    }
+	}
+
+      if (live)
+	_disk_cache_block_deref (live);
+    }
+
   ext2_debug ("writing disk page %lld[%zu]", offset, length);
 
   STAT_INC (disk_pageouts);
@@ -672,7 +773,7 @@ disk_pager_write_page (vm_offset_t page, void *buf)
 	}
 
       if (!err)
-	err = pending_blocks_write (&pb);
+	err = pending_blocks_write (&pb, NULL);
     }
   else
     {
@@ -697,6 +798,8 @@ disk_pager_notify_evict (vm_offset_t page)
   if (disk_cache_info[index].ref_count == 0 &&
       !(disk_cache_info[index].flags & DC_DONT_REUSE))
     disk_cache_info_free_push (&disk_cache_info[index]);
+  /* A deferred slot may just have become reusable. */
+  disk_cache_info_deferred_promote ();
   pthread_mutex_unlock (&disk_cache_lock);
 }
 
@@ -909,12 +1012,14 @@ diskfs_grow (struct node *node, off_t size, struct protid *cred)
 }
 
 /* This syncs a single file (NODE) to disk.  Wait for all I/O to complete
-   if WAIT is set.  NODE->lock must be held.  */
-void
-diskfs_file_update (struct node *node, int wait)
+   if WAIT is set.  NODE->lock must be held.  Returns the first
+   writeback error (pager sync or pokel sync), or 0. */
+error_t
+diskfs_file_update_error (struct node *node, int wait)
 {
   struct pager *pager;
   diskfs_transaction_t *txn;
+  error_t err = 0;
 
   /* File data is not journaled, so a file's pages are written back here.
      With a journal, a directory's blocks are: the commit makes its edits
@@ -923,15 +1028,15 @@ diskfs_file_update (struct node *node, int wait)
      intercepted and copied, after every edit.  */
   if (!ext2_journal || !S_ISDIR (node->dn_stat.st_mode))
     {
-      pthread_spin_lock (&node_to_page_lock);
+      pthread_mutex_lock (&node_to_page_lock);
       pager = diskfs_node_disknode (node)->pager;
       if (pager)
 	ports_port_ref (pager);
-      pthread_spin_unlock (&node_to_page_lock);
+      pthread_mutex_unlock (&node_to_page_lock);
 
       if (pager)
 	{
-	  pager_sync (pager, wait);
+	  err = pager_sync (pager, wait);
 	  ports_port_deref (pager);
 	}
     }
@@ -944,7 +1049,13 @@ diskfs_file_update (struct node *node, int wait)
        data above on disk; waiting here would make the inode update force
        a commit.  */
     wait = 0;
-  pokel_sync_or_release (&diskfs_node_disknode (node)->indir_pokel, wait);
+  {
+    error_t perr = pokel_sync_or_release
+      (&diskfs_node_disknode (node)->indir_pokel, wait);
+
+    if (perr && !err)
+      err = perr;
+  }
 
   /* Every caller holds a handle except diskfs_S_file_sync, which opens
      none around the writeback above (holding one there would stall every
@@ -953,6 +1064,15 @@ diskfs_file_update (struct node *node, int wait)
   txn = diskfs_journal_start_transaction ();
   diskfs_node_update (node, wait);
   diskfs_journal_stop_transaction (txn);
+
+  return err;
+}
+
+/* Compatibility shim for the historical void entry point. */
+void
+diskfs_file_update (struct node *node, int wait)
+{
+  diskfs_file_update_error (node, wait);
 }
 
 /* Invalidate any pager data associated with NODE.  */
@@ -962,11 +1082,11 @@ flush_node_pager (struct node *node)
   struct pager *pager;
   struct disknode *dn = diskfs_node_disknode (node);
 
-  pthread_spin_lock (&node_to_page_lock);
+  pthread_mutex_lock (&node_to_page_lock);
   pager = dn->pager;
   if (pager)
     ports_port_ref (pager);
-  pthread_spin_unlock (&node_to_page_lock);
+  pthread_mutex_unlock (&node_to_page_lock);
 
   if (pager)
     {
@@ -1003,10 +1123,10 @@ pager_clear_user_data (struct user_pager_info *upi)
     {
       struct pager *pager;
 
-      pthread_spin_lock (&node_to_page_lock);
+      pthread_mutex_lock (&node_to_page_lock);
       pager = diskfs_node_disknode (upi->node)->pager;
       assert_backtrace (!pager || pager_get_upi (pager) != upi);
-      pthread_spin_unlock (&node_to_page_lock);
+      pthread_mutex_unlock (&node_to_page_lock);
 
       /* Dropping the last reference can write the node back, which starts
 	 a journal transaction on this pager thread.  */
@@ -1026,14 +1146,14 @@ pager_dropweak (struct user_pager_info *upi)
     {
       struct pager *pager;
 
-      pthread_spin_lock (&node_to_page_lock);
+      pthread_mutex_lock (&node_to_page_lock);
       pager = diskfs_node_disknode (upi->node)->pager;
       if (pager && pager_get_upi (pager) == upi)
 	{
 	  diskfs_node_disknode (upi->node)->pager = NULL;
 	  ports_port_deref_weak (pager);
 	}
-      pthread_spin_unlock (&node_to_page_lock);
+      pthread_mutex_unlock (&node_to_page_lock);
     }
 }
 
@@ -1053,18 +1173,35 @@ pthread_mutex_t disk_cache_lock;
 /* Fired when a re-association is done.  */
 pthread_cond_t disk_cache_reassociation;
 
-/* Linked list of potentially unused blocks. */
+/* Linked lists of potentially unused blocks: the reusable stack,
+   and a deferred list for entries pop found temporarily unusable
+   (still incore or still referenced).  Deferred entries return to
+   the reusable stack when their last reference drops or their page
+   is evicted; without the deferred list pop discarded them for
+   good, leaking slots out of the cache until it starved. */
 static struct disk_cache_info *disk_cache_info_free;
+static struct disk_cache_info *disk_cache_info_deferred;
+static int disk_cache_deferred_dirty;
 static pthread_mutex_t disk_cache_info_free_lock;
 
 /* Get a reusable entry.  Must be called with disk_cache_lock
-   held.  */
+   held, which also serializes the flags/ref_count checks below
+   against deref and evict updates.
+
+   Entries that turn out to be temporarily unusable (still incore:
+   the kernel has not evicted the page yet, so the slot cannot be
+   re-associated; or still referenced) are moved to the deferred
+   list instead of being dropped, and come back when the condition
+   clears (see disk_cache_info_deferred_promote).  DC_FIXED entries
+   never legitimately reach the free list (push filters them), so
+   one appearing here is returned to the deferred list as well; it
+   simply never promotes. */
 static struct disk_cache_info *
 disk_cache_info_free_pop (void)
 {
   struct disk_cache_info *p;
 
-  do
+  for (;;)
     {
       pthread_mutex_lock (&disk_cache_info_free_lock);
       p = disk_cache_info_free;
@@ -1074,16 +1211,108 @@ disk_cache_info_free_pop (void)
 	  p->next = NULL;
 	}
       pthread_mutex_unlock (&disk_cache_info_free_lock);
+
+      if (!p)
+	return NULL;
+
+      if (!(p->flags & DC_DONT_REUSE) && p->ref_count == 0)
+	return p;
+
+      /* Temporarily unusable: park it, do not lose it. */
+      pthread_mutex_lock (&disk_cache_info_free_lock);
+      p->next = disk_cache_info_deferred;
+      disk_cache_info_deferred = p;
+      p->flags |= DC_DEFERRED;
+      disk_cache_deferred_dirty = 1;
+      pthread_mutex_unlock (&disk_cache_info_free_lock);
     }
-  while (p && (p->flags & DC_DONT_REUSE || p->ref_count > 0));
-  return p;
 }
 
-/* Add P to the list of potentially re-usable entries.  */
+/* Sweep deferred entries that have become reusable onto the free
+   stack.  Called with disk_cache_lock held (from deref and evict).
+
+   The dirty flag makes the common path O(1): deref/evict already
+   unlink+push the slot they touched (disk_cache_info_free_push), so
+   this only has to handle entries that became reusable without a
+   deref/evict of their own slot -- parked (and flagged dirty) by
+   pop while they were, say, in core, then evicted or unreferenced
+   through some other path.  With no park since the last sweep,
+   nothing new can have become reusable, so skip the walk entirely;
+   without the gate every deref would pay an O(deferred) scan for as
+   long as pinned slots sit parked, which is exactly the churn case
+   parking exists for.  Promoted entries clear DC_DEFERRED. */
+static void
+disk_cache_info_deferred_promote (void)
+{
+  pthread_mutex_lock (&disk_cache_info_free_lock);
+  if (!disk_cache_deferred_dirty)
+    {
+      pthread_mutex_unlock (&disk_cache_info_free_lock);
+      return;
+    }
+  struct disk_cache_info **link = &disk_cache_info_deferred;
+  while (*link)
+    {
+      struct disk_cache_info *p = *link;
+      if (!(p->flags & DC_DONT_REUSE) && p->ref_count == 0)
+	{
+	  *link = p->next;
+	  p->flags &= ~DC_DEFERRED;
+	  p->next = disk_cache_info_free;
+	  disk_cache_info_free = p;
+	}
+      else
+	link = &p->next;
+    }
+  disk_cache_deferred_dirty = 0;
+  pthread_mutex_unlock (&disk_cache_info_free_lock);
+}
+
+/* Unlink P from the deferred list.  Called with
+   disk_cache_info_free_lock held and P flagged DC_DEFERRED.  A slot
+   must be on at most one list: deref/evict push a slot whose last
+   reference just dropped, but the same slot may still sit on the
+   deferred list (pop parked it while it was pinned).  Pushing it
+   without unlinking first would put it on both lists, and promote
+   would then follow a stale deferred link into a slot already
+   re-associated. */
+static void
+disk_cache_info_deferred_remove (struct disk_cache_info *p)
+{
+  struct disk_cache_info **link = &disk_cache_info_deferred;
+  while (*link)
+    {
+      if (*link == p)
+	{
+	  *link = p->next;
+	  p->flags &= ~DC_DEFERRED;
+	  /* The remover owns the entry now: clear its link so the
+	     caller's free_push guard (!next) does not mistake the
+	     stale deferred successor for membership and skip the
+	     push, leaking the slot off both lists. */
+	  p->next = NULL;
+	  return;
+	}
+      link = &(*link)->next;
+    }
+  /* Flagged deferred but not found: membership is maintained under
+     the same lock, so this is a bookkeeping bug, not a race. */
+  assert_backtrace (0);
+}
+
+/* Add P to the list of potentially re-usable entries.  If P is on
+   the deferred list it is unlinked first (which clears its link),
+   then pushed unless already on the free list (next non-NULL).
+   Callers hold disk_cache_lock, and next is only written under
+   disk_cache_info_free_lock, so the test is stable.  The DC_DEFERRED
+   bit keeps the common case (P was never parked) from walking the
+   deferred list on every push. */
 static void
 disk_cache_info_free_push (struct disk_cache_info *p)
 {
   pthread_mutex_lock (&disk_cache_info_free_lock);
+  if (p->flags & DC_DEFERRED)
+    disk_cache_info_deferred_remove (p);
   if (! p->next)
     {
       p->next = disk_cache_info_free;
@@ -1099,6 +1328,9 @@ disk_cache_init (void)
   if (block_size != vm_page_size)
     ext2_panic ("Block size %u != vm_page_size %lu",
 		block_size, (unsigned long)vm_page_size);
+  if (sizeof (vm_page_data_t) != vm_page_size)
+    ext2_panic ("vm_page_data_t size %zu != vm_page_size %lu",
+		sizeof (vm_page_data_t), (unsigned long)vm_page_size);
 
   pthread_mutex_init (&disk_cache_lock, NULL);
   pthread_cond_init (&disk_cache_reassociation, NULL);
@@ -1146,60 +1378,78 @@ disk_cache_init (void)
   disk_cache_initialized = 1;
 }
 
+/* Return unused in-core pages so their slots become reusable.
+   Called with no locks held.  Order matters: pokes hold the only
+   references keeping dirty metadata blocks out of the free list, so
+   sync the pokel first.  Then hand back everything from the first
+   non-fixed slot in one RPC (the old code paid one RPC per
+   contiguous run, plus a touch-all sweep that faulted evicted pages
+   back in just to learn they were gone; DC_INCORE tracking already
+   says which slots are reusable, and the caller re-checks the free
+   list after the evictions this provokes).
+
+   Progress is not guaranteed: a lost eviction notification leaves a
+   slot DC_INCORE for good, and the return fails while the pager is
+   not NORMAL.  Retrying with no sleep would spin under global_lock,
+   so failed returns sleep at once and repeated no-progress rounds
+   count up in disk_cache_starve_rounds (reset on a successful pop)
+   and sleep every few rounds. */
+static int disk_cache_starve_rounds;
 static void
 disk_cache_return_unused (void)
 {
-  int index;
-
-  /* XXX: Touch all pages.  It seems that sometimes GNU Mach "forgets"
-     to notify us about evicted pages.  Disk cache must be
-     unlocked.  */
-  for (vm_offset_t i = 0; i < disk_cache_size; i += vm_page_size)
-    *(volatile char *)(disk_cache + i);
-
-  /* Release some references to cached blocks.  */
-  pokel_sync_or_release (&global_pokel, 1);
-
-  /* Return unused pages that are in core.  */
-  int pending_begin = -1, pending_end = -1;
   pthread_mutex_lock (&disk_cache_lock);
-  for (index = 0; index < disk_cache_blocks; index++)
-    if (! (disk_cache_info[index].flags & (DC_DONT_REUSE & ~DC_INCORE))
-	&& ! disk_cache_info[index].ref_count)
-      {
-	ext2_debug ("return %u -> %d",
-		    disk_cache_info[index].block, index);
-	if (index != pending_end)
-	  {
-	    /* Return previous region, if there is such, ... */
-	    if (pending_end >= 0)
-	      {
-		pthread_mutex_unlock (&disk_cache_lock);
-		pager_return_some (diskfs_disk_pager,
-				   pending_begin * vm_page_size,
-				   (pending_end - pending_begin)
-				   * vm_page_size, 1);
-		pthread_mutex_lock (&disk_cache_lock);
-	      }
-	    /* ... and start new region.  */
-	    pending_begin = index;
-	  }
-	pending_end = index + 1;
-      }
-
+  int any_incore = 0;
+  int fixed_end_index = group_desc_block_end;
+  for (int index = 0; index < disk_cache_blocks; index++)
+    {
+      /* Slots below group_desc_block_end are the DC_FIXED
+	 superblock/group-descriptor slots mapped by disk_cache_init;
+	 the whole-cache return below must not include them.  */
+      assert_backtrace ((index < fixed_end_index)
+			== !!(disk_cache_info[index].flags & DC_FIXED));
+      if ((disk_cache_info[index].flags & DC_INCORE)
+	  && ! disk_cache_info[index].ref_count)
+	{
+	  any_incore = 1;
+	  break;
+	}
+    }
   pthread_mutex_unlock (&disk_cache_lock);
 
-  /* Return last region, if there is such.   */
-  if (pending_end >= 0)
-    pager_return_some (diskfs_disk_pager,
-		       pending_begin * vm_page_size,
-		       (pending_end - pending_begin) * vm_page_size,
-		       1);
-  else
+  /* Release poke references first so dirty blocks join the free
+     list; in the starving case this is the only way slots free up,
+     so sync and give holders a moment before the caller retries. */
+  pokel_sync_or_release (&global_pokel, 1);
+
+  if (!any_incore)
     {
       ext2_debug ("ext2fs: disk cache is starving\n");
+      sleep (1);
+      return;
+    }
 
-      /* Give it some time.  This should happen rarely.  */
+  vm_offset_t fixed_end = (vm_offset_t) group_desc_block_end
+    << log2_block_size;
+  if (fixed_end >= disk_cache_size)
+    {
+      sleep (1);
+      return;
+    }
+
+  error_t err = pager_return_some (diskfs_disk_pager, fixed_end,
+				    disk_cache_size - fixed_end, 1);
+  if (err)
+    {
+      ext2_debug ("ext2fs: disk cache return failed: %s\n",
+		  strerror (err));
+      sleep (1);
+      return;
+    }
+
+  if (++disk_cache_starve_rounds >= 4)
+    {
+      disk_cache_starve_rounds = 0;
       sleep (1);
     }
 }
@@ -1303,7 +1553,8 @@ retry_ref:
       goto retry_ref;
     }
 
-  /* Suitable place is found.  */
+  /* Suitable place is found: starvation rounds are over. */
+  disk_cache_starve_rounds = 0;
   index = info - disk_cache_info;
 
   /* Calculate pointer to data.  */
@@ -1439,6 +1690,8 @@ _disk_cache_block_deref (void *ptr)
   if (disk_cache_info[index].ref_count == 0 &&
       !(disk_cache_info[index].flags & DC_DONT_REUSE))
     disk_cache_info_free_push (&disk_cache_info[index]);
+  /* A deferred slot may just have become reusable. */
+  disk_cache_info_deferred_promote ();
   pthread_mutex_unlock (&disk_cache_lock);
 }
 
@@ -1531,7 +1784,7 @@ diskfs_get_filemap (struct node *node, vm_prot_t prot)
 	  || S_ISREG (node->dn_stat.st_mode)
 	  || (S_ISLNK (node->dn_stat.st_mode)));
 
-  pthread_spin_lock (&node_to_page_lock);
+  pthread_mutex_lock (&node_to_page_lock);
 
   pager = diskfs_node_disknode (node)->pager;
   if (pager)
@@ -1546,7 +1799,7 @@ diskfs_get_filemap (struct node *node, vm_prot_t prot)
                                   MAY_CACHE, MEMORY_OBJECT_COPY_DELAY, 0);
       if (pager == NULL)
         {
-          pthread_spin_unlock (&node_to_page_lock);
+          pthread_mutex_unlock (&node_to_page_lock);
           return MACH_PORT_NULL;
         }
 
@@ -1561,7 +1814,7 @@ diskfs_get_filemap (struct node *node, vm_prot_t prot)
       ports_port_ref_weak (pager);
     }
 
-  pthread_spin_unlock (&node_to_page_lock);
+  pthread_mutex_unlock (&node_to_page_lock);
 
   if (prot & VM_PROT_WRITE)
     right = ports_get_send_right (pager);
@@ -1582,11 +1835,11 @@ drop_pager_softrefs (struct node *node)
 {
   struct pager *pager;
 
-  pthread_spin_lock (&node_to_page_lock);
+  pthread_mutex_lock (&node_to_page_lock);
   pager = diskfs_node_disknode (node)->pager;
   if (pager)
     ports_port_ref (pager);
-  pthread_spin_unlock (&node_to_page_lock);
+  pthread_mutex_unlock (&node_to_page_lock);
 
   if (MAY_CACHE && pager)
     {
@@ -1611,11 +1864,11 @@ allow_pager_softrefs (struct node *node)
 {
   struct pager *pager;
 
-  pthread_spin_lock (&node_to_page_lock);
+  pthread_mutex_lock (&node_to_page_lock);
   pager = diskfs_node_disknode (node)->pager;
   if (pager)
     ports_port_ref (pager);
-  pthread_spin_unlock (&node_to_page_lock);
+  pthread_mutex_unlock (&node_to_page_lock);
 
   if (MAY_CACHE && pager)
     pager_change_attributes (pager, 1, MEMORY_OBJECT_COPY_DELAY, 0);
@@ -1663,16 +1916,26 @@ diskfs_shutdown_pager (void)
      pager, just make sure it's synced. */
 }
 
-/* Sync all the pagers. */
-void
+/* Sync all the pagers.  Returns the first writeback or device
+   flush error seen, or 0 if everything reached the backing store:
+   callers that promise durability (syncfs, shutdown) must not
+   report success over a page that never landed. */
+error_t
 diskfs_sync_everything (int wait)
 {
+  error_t first_err = 0;
+
   error_t sync_one (void *v_p)
     {
       struct pager *p = v_p;
       /* As in diskfs_file_update, a directory's blocks are journaled.  */
       if (!ext2_journal || !S_ISDIR (pager_get_upi (p)->node->dn_stat.st_mode))
-	pager_sync (p, wait);
+	{
+	  error_t err = pager_sync (p, wait);
+
+	  if (err && !first_err)
+	    first_err = err;
+	}
       return 0;
     }
 
@@ -1690,14 +1953,25 @@ diskfs_sync_everything (int wait)
   ports_bucket_iterate (file_pager_bucket, sync_one);
 
   /* Do things on the the disk pager.  */
-  pokel_sync_or_release (&global_pokel, wait);
+  {
+    error_t err = pokel_sync_or_release (&global_pokel, wait);
+
+    if (err && !first_err)
+      first_err = err;
+  }
   /* With a journal too: the commit's flush came before the file data.  */
   if (wait)
     {
       error_t err = store_sync (store);
       if (err && err != EOPNOTSUPP && err != D_INVALID_OPERATION)
-        ext2_warning ("device flush failed: %s", strerror (err));
+        {
+          ext2_warning ("device flush failed: %s", strerror (err));
+          if (!first_err)
+            first_err = err;
+        }
     }
+
+  return first_err;
 }
 
 static void

@@ -25,6 +25,7 @@
 struct args
 {
   int wait;
+  error_t err;
 };
 
 static error_t
@@ -32,7 +33,12 @@ helper (void *cookie, const char *name, mach_port_t control)
 {
   struct args *args = cookie;
   (void) name;
-  fsys_syncfs (control, args->wait, 1);
+  {
+    error_t err = fsys_syncfs (control, args->wait, 1);
+
+    if (err && !args->err)
+      args->err = err;
+  }
   return 0;
 }
 
@@ -44,8 +50,8 @@ diskfs_S_fsys_syncfs (struct diskfs_control *pi,
 		      int wait,
 		      int children)
 {
-  struct args args = { wait };
-  error_t err = 0;
+  struct args args = { wait, 0 };
+  error_t err;
 
   if (!pi)
     return EOPNOTSUPP;
@@ -61,10 +67,21 @@ diskfs_S_fsys_syncfs (struct diskfs_control *pi,
   if (diskfs_synchronous)
     wait = 1;
   
+  err = args.err;
   if (! diskfs_readonly)
     {
-      diskfs_sync_everything (wait);
-      diskfs_set_hypermetadata (wait, 0);
+      /* As in file_syncfs: our own sync and superblock always run,
+	 even when a child translator failed, so a child returning
+	 EOPNOTSUPP does not leave our free counts stale on disk.
+	 clean=0 clears VALID_FS, the safe state on failure. */
+      error_t serr = diskfs_sync_everything (wait);
+
+      if (serr && !err)
+	err = serr;
+
+      error_t herr = diskfs_set_hypermetadata (wait, 0);
+      if (herr && !err)
+	err = herr;
     }
 
  out:

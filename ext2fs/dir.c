@@ -102,6 +102,66 @@ diskfs_null_dirstat (struct dirstat *ds)
   ds->type = LOOKUP;
 }
 
+/* Unmap DS's directory mapping and reset it to the ignored
+   state, so a later drop cannot unmap the same range again
+   and destroy a live mapping that reused the address.
+   Stat, idx and entry are kept: tails below still read
+   them after the unmap.  */
+static void
+dirstat_unmap (struct dirstat *ds)
+{
+  munmap ((caddr_t) ds->mapbuf, ds->mapextent);
+  ds->mapbuf = 0;
+  ds->mapextent = 0;
+  ds->type = LOOKUP;
+}
+
+/* Reconcile DP's cached count for block BLK with COUNT just
+   scanned/counted from the block, storing COUNT on match
+   (or when unknown, -1).  On mismatch, log it, invalidate
+   only BLK (edits desync only their own block), and return
+   EIO.  Callers run under the node lock, so this must
+   never assert: aborting would strand every later thread
+   on that lock forever.  */
+static error_t
+dirents_reconcile (struct node *dp, int blk, int count)
+{
+  int cached = diskfs_node_disknode (dp)->dirents[blk];
+
+  if (cached != -1 && cached != count)
+    {
+      ext2_warning ("dirents mismatch: inode: %" PRIu64
+		    " block: %d cached: %d scanned: %d",
+		    dp->cache_id, blk, cached, count);
+      diskfs_node_disknode (dp)->dirents[blk] = -1;
+      return EIO;
+    }
+  diskfs_node_disknode (dp)->dirents[blk] = count;
+  return 0;
+}
+
+/* Report whether ENTRY fits inside the directory block
+   [BLOCK, BLOCK + DIRBLKSIZ): rec_len is nonzero and aligned, the
+   name fits both the entry and EXT2_NAME_LEN without a NUL, and
+   the entry does not run past the block end (last, so the name
+   scan is already bounded).  One predicate for the scan, the
+   direnter slots and the COMPRESS tail, so their notion of a
+   torn entry cannot drift apart.  The caller checks the slot's
+   own requirements (inode value, space for the new name).  */
+static int
+dir_entry_valid (vm_address_t entry, vm_address_t block)
+{
+  struct ext2_dir_entry_2 *e = (struct ext2_dir_entry_2 *) entry;
+  size_t reclen = le16toh (e->rec_len);
+
+  return reclen
+    && reclen % EXT2_DIR_PAD == 0
+    && e->name_len <= EXT2_NAME_LEN
+    && entry + reclen <= block + DIRBLKSIZ
+    && EXT2_DIR_REC_LEN (e->name_len) <= reclen
+    && !memchr (e->name, '\0', e->name_len);
+}
+
 static error_t
 dirscanblock (vm_address_t blockoff, struct node *dp, int idx,
 	      const char *name, size_t namelen, enum lookup_type type,
@@ -146,8 +206,12 @@ diskfs_lookup_hard (struct node *dp, const char *name, lookup_flags_t l_flags,
   int spec_dotdot;
   struct node *np = 0;
   ino_t retry_dotdot = 0;
+  /* A ".." lookup carries SPEC_DOTDOT alongside the lookup type.  Compare
+     the type alone so a read-only special lookup does not request a
+     writable pager that keeps the directory from becoming read-only.  */
   vm_prot_t prot =
-    (l_flags == LOOKUP) ? VM_PROT_READ : (VM_PROT_READ | VM_PROT_WRITE);
+    (l_flags & ~SPEC_DOTDOT) == LOOKUP ? VM_PROT_READ
+                                       : (VM_PROT_READ | VM_PROT_WRITE);
   memory_object_t memobj;
   vm_address_t buf = 0;
   vm_size_t buflen = 0;
@@ -156,14 +220,14 @@ diskfs_lookup_hard (struct node *dp, const char *name, lookup_flags_t l_flags,
   int looped;
   enum lookup_type type;
 
-  if ((l_flags == REMOVE) || (l_flags == RENAME))
+  spec_dotdot = l_flags & SPEC_DOTDOT;
+  type = l_flags & ~SPEC_DOTDOT;
+
+  if (type == REMOVE || type == RENAME)
     assert_backtrace (npp);
 
   if (npp)
     *npp = 0;
-
-  spec_dotdot = l_flags & SPEC_DOTDOT;
-  type = l_flags & ~SPEC_DOTDOT;
 
   namelen = strlen (name);
 
@@ -262,6 +326,7 @@ diskfs_lookup_hard (struct node *dp, const char *name, lookup_flags_t l_flags,
 	    }
 	  else
 	    {
+	      /* A child is locked while DP stays locked.  */
 	      err = diskfs_cached_lookup (inum, &np);
 	      if (err)
 		goto out;
@@ -283,18 +348,58 @@ diskfs_lookup_hard (struct node *dp, const char *name, lookup_flags_t l_flags,
 	  /* Check to see that we got the same answer as last time. */
 	  if (inum != retry_dotdot)
 	    {
-	      /* Drop what we *thought* was .. (but isn't any more) and
-		 try *again*. */
-	      diskfs_nput (np);
+	      /* Drop what we *thought* was .. and try again.  NP is
+		 NULL or reference-held but unlocked (both dances drop
+		 its lock before relocking DP).  Use nrele, never nput:
+		 nput would unlock a node held by someone else. */
+	      if (np)
+	        diskfs_nrele (np);
+	      np = NULL;
 	      pthread_mutex_unlock (&dp->lock);
 	      err = diskfs_cached_lookup (inum, &np);
+	      /* Keep the reference, drop the target lock before
+		 relocking DP (no wait holds the target).  Acceptance
+		 below retakes it only after the rescan confirms. */
+	      if (!err)
+		{
+		  diskfs_nref (np);
+		  diskfs_nput (np);
+		}
 	      pthread_mutex_lock (&dp->lock);
 	      if (err)
 		goto out;
 	      retry_dotdot = inum;
 	      goto try_again;
 	    }
-	  /* Otherwise, we got it fine and np is already set properly. */
+	  /* Entry confirmed.  The dance kept the reference but
+	     dropped the lock; retake it below.  The first-dance
+	     branch (np == NULL) fetches the locked node fresh. */
+	  else if (np)
+	    {
+	      /* Retake the target lock without holding DP across
+		 the wait (ABBA).  If the node is no longer this
+		 scan's entry, put it and rescan. */
+	      pthread_mutex_unlock (&dp->lock);
+	      pthread_mutex_lock (&np->lock);
+	      pthread_mutex_lock (&dp->lock);
+	      if (np != dp && np->cache_id != inum)
+		{
+		  diskfs_nput (np);
+		  np = NULL;
+		  goto try_again;
+		}
+	    }
+	  else
+	    {
+	      pthread_mutex_unlock (&dp->lock);
+	      err = diskfs_cached_lookup (inum, &np);
+	      if (err)
+		{
+		  pthread_mutex_lock (&dp->lock);
+		  goto out;
+		}
+	      pthread_mutex_lock (&dp->lock);
+	    }
 	}
       else if (!spec_dotdot)
 	{
@@ -303,7 +408,10 @@ diskfs_lookup_hard (struct node *dp, const char *name, lookup_flags_t l_flags,
 	     right.  */
 	  pthread_mutex_unlock (&dp->lock);
 	  err = diskfs_cached_lookup (inum, &np);
+	  if (!err)
+	    diskfs_nput (np);
 	  pthread_mutex_lock (&dp->lock);
+	  np = NULL;
 	  if (err)
 	    goto out;
 	  retry_dotdot = inum;
@@ -417,12 +525,7 @@ dirscanblock (vm_address_t blockaddr, struct node *dp, int idx,
     {
       entry = (struct ext2_dir_entry_2 *)currentoff;
 
-      if (!le16toh (entry->rec_len)
-	  || le16toh (entry->rec_len) % EXT2_DIR_PAD
-	  || entry->name_len > EXT2_NAME_LEN
-	  || currentoff + le16toh (entry->rec_len) > blockaddr + DIRBLKSIZ
-	  || EXT2_DIR_REC_LEN (entry->name_len) > le16toh (entry->rec_len)
-	  || memchr (entry->name, '\0', entry->name_len))
+      if (!dir_entry_valid (currentoff, blockaddr))
 	{
 	  ext2_warning ("bad directory entry: inode: %" PRIu64 " offset: %lu",
 			dp->cache_id,
@@ -508,16 +611,23 @@ dirscanblock (vm_address_t blockaddr, struct node *dp, int idx,
 	  for (i = 0; i < dp->dn_stat.st_size/DIRBLKSIZ; i++)
 	    diskfs_node_disknode (dp)->dirents[i] = -1;
 	}
-      /* Make sure the count is correct if there is one now. */
-      assert_backtrace (diskfs_node_disknode (dp)->dirents[idx] == -1
-	      || diskfs_node_disknode (dp)->dirents[idx] == nentries);
-      diskfs_node_disknode (dp)->dirents[idx] = nentries;
+      /* Reconcile the full-block scan (see helper).  */
+      {
+	error_t err = dirents_reconcile (dp, idx, nentries);
+	if (err)
+	  return err;
+      }
 
       return ENOENT;
     }
 
-  /* We have found the required name. */
-
+  /* We have found the required name.  The scan stopped
+     early, so nentries is a prefix count, not the block
+     total: never compare it to the cached count here.
+     Refresh instead if the cache is known-stale for this
+     block? No: a found entry proves nothing about the
+     tail.  Leave the cached count alone; a later full
+     scan or recount reconciles it.  */
   if (ds && type == CREATE)
     ds->type = LOOKUP;		/* it's invalid now */
   else if (ds && (type == REMOVE || type == RENAME))
@@ -588,7 +698,9 @@ dirblock_mark_dirty (block_t blk, vm_address_t data)
   return err;
 }
 
-/* Give up directory block BLK, which was never edited.  */
+/* Give up directory block BLK, which was never edited (and, from the
+   fault preemptor in libdiskfs, may hold a partial edit that was
+   never marked dirty).  */
 static void
 dirblock_release_access (block_t blk)
 {
@@ -629,7 +741,7 @@ diskfs_direnter_hard (struct node *dp, const char *name, struct node *np,
       err = dirblock_get_write_access (dp, ds->idx, 0, &blk);
       if (err)
 	{
-	  munmap ((caddr_t) ds->mapbuf, ds->mapextent);
+	  dirstat_unmap (ds);
 	  return err;
 	}
     }
@@ -641,18 +753,47 @@ diskfs_direnter_hard (struct node *dp, const char *name, struct node *np,
   switch (ds->stat)
     {
     case TAKE:
-      /* We are supposed to consume this slot. */
-      assert_backtrace (le32toh (ds->entry->inode) == 0
-			&& le16toh (ds->entry->rec_len) >= needed);
+      /* We are supposed to consume this slot.  A refreshed
+	 torn entry can make its rec_len unusable, so check
+	 it (and the entry shape) instead of asserting: fail
+	 with EIO like the COMPRESS tail validation below.  */
+      if (le32toh (ds->entry->inode) != 0
+	  || !dir_entry_valid ((vm_address_t) ds->entry,
+			       ds->mapbuf + ds->idx * DIRBLKSIZ)
+	  || le16toh (ds->entry->rec_len) < needed)
+	{
+	  ext2_warning ("bad directory entry: inode: %" PRIu64
+			" offset: %lu",
+			dp->cache_id,
+			(unsigned long) ((vm_address_t) ds->entry
+					   - ds->mapbuf));
+	  dirblock_release_access (blk);
+	  dirstat_unmap (ds);
+	  return EIO;
+	}
 
       new = ds->entry;
       break;
 
     case SHRINK:
       /* We are supposed to take the extra space at the end
-	 of this slot. */
+	 of this slot.  As in TAKE, a torn entry must fail
+	 with EIO before the split writes anything.  */
       oldneeded = EXT2_DIR_REC_LEN (ds->entry->name_len);
-      assert_backtrace (le16toh (ds->entry->rec_len) - oldneeded >= needed);
+      if (le32toh (ds->entry->inode) == 0
+	  || !dir_entry_valid ((vm_address_t) ds->entry,
+			       ds->mapbuf + ds->idx * DIRBLKSIZ)
+	  || le16toh (ds->entry->rec_len) - oldneeded < needed)
+	{
+	  ext2_warning ("bad directory entry: inode: %" PRIu64
+			" offset: %lu",
+			dp->cache_id,
+			(unsigned long) ((vm_address_t) ds->entry
+					   - ds->mapbuf));
+	  dirblock_release_access (blk);
+	  dirstat_unmap (ds);
+	  return EIO;
+	}
 
       new = (struct ext2_dir_entry_2 *) ((vm_address_t) ds->entry + oldneeded);
 
@@ -667,6 +808,43 @@ diskfs_direnter_hard (struct node *dp, const char *name, struct node *np,
 	 for the new entry. */
       fromoff = tooff = (vm_address_t) ds->entry;
 
+      /* Validate the whole tail before mutating anything, with
+	 dir_entry_valid, the same predicate the dirsearch scan
+	 applies.  The scan validated this block when it chose
+	 COMPRESS, but the mapping can be refreshed between scan
+	 and compress, and a torn block (interrupted earlier
+	 edit) can carry a zero or
+	 otherwise bogus rec_len: without validation the loop either
+	 never advances (zero rec_len spins in memmove holding the
+	 node lock) or copies out of bounds (oversized rec_len), and
+	 breaking out mid-copy as a previous guard did installs the
+	 new entry over live entries past the corruption.  Fail with
+	 EIO before any mutation instead, like the readers.  */
+      while (fromoff < (vm_address_t) ds->entry + DIRBLKSIZ)
+	{
+	  struct ext2_dir_entry_2 *from = (struct ext2_dir_entry_2 *)fromoff;
+	  size_t fromreclen = le16toh (from->rec_len);
+
+	  if (!dir_entry_valid (fromoff, (vm_address_t) ds->entry))
+	    {
+	      ext2_warning ("bad directory entry: inode: %" PRIu64
+			    " offset: %lu",
+			    dp->cache_id,
+			    (unsigned long) (fromoff
+					       - (vm_address_t) ds->entry
+					       + ds->idx * DIRBLKSIZ));
+	      /* Give up the journal reservation taken above before
+		 failing: commit would otherwise log its empty shadow
+		 as the edited block (and the commit walk asserts
+		 that an awaiting buffer was never given up).  */
+	      dirblock_release_access (blk);
+	      dirstat_unmap (ds);
+	      return EIO;
+	    }
+	  fromoff += fromreclen;
+	}
+
+      fromoff = (vm_address_t) ds->entry;
       while (fromoff < (vm_address_t) ds->entry + DIRBLKSIZ)
 	{
 	  struct ext2_dir_entry_2 *from = (struct ext2_dir_entry_2 *)fromoff;
@@ -700,7 +878,7 @@ diskfs_direnter_hard (struct node *dp, const char *name, struct node *np,
       if ((off_t)(oldsize + DIRBLKSIZ) != (dp->dn_stat.st_size + DIRBLKSIZ))
 	{
 	  /* We can't possibly map the whole directory in.  */
-	  munmap ((caddr_t) ds->mapbuf, ds->mapextent);
+	  dirstat_unmap (ds);
 	  return EOVERFLOW;
 	}
       while (oldsize + DIRBLKSIZ > dp->allocsize)
@@ -708,7 +886,7 @@ diskfs_direnter_hard (struct node *dp, const char *name, struct node *np,
 	  err = diskfs_grow (dp, oldsize + DIRBLKSIZ, cred);
 	  if (err)
 	    {
-	      munmap ((caddr_t) ds->mapbuf, ds->mapextent);
+	      dirstat_unmap (ds);
 	      return err;
 	    }
 	}
@@ -716,7 +894,7 @@ diskfs_direnter_hard (struct node *dp, const char *name, struct node *np,
       err = dirblock_get_write_access (dp, ds->idx, 1, &blk);
       if (err)
 	{
-	  munmap ((caddr_t) ds->mapbuf, ds->mapextent);
+	  dirstat_unmap (ds);
 	  return err;
 	}
 
@@ -727,7 +905,7 @@ diskfs_direnter_hard (struct node *dp, const char *name, struct node *np,
 	  if (err == EKERN_MEMORY_ERROR)
 	    err = ENOSPC;
 	  dirblock_release_access (blk);
-	  munmap ((caddr_t) ds->mapbuf, ds->mapextent);
+	  dirstat_unmap (ds);
 	  return err;
 	}
 
@@ -767,7 +945,7 @@ diskfs_direnter_hard (struct node *dp, const char *name, struct node *np,
   dp->dn_set_mtime = 1;
 
   err = dirblock_mark_dirty (blk, ds->mapbuf + ds->idx * DIRBLKSIZ);
-  munmap ((caddr_t) ds->mapbuf, ds->mapextent);
+  dirstat_unmap (ds);
   if (err)
     return err;
 
@@ -817,9 +995,7 @@ diskfs_direnter_hard (struct node *dp, const char *name, struct node *np,
 	}
     }
 
-  diskfs_file_update (dp, diskfs_synchronous);
-
-  return 0;
+  return diskfs_file_update_error (dp, diskfs_synchronous);
 }
 
 /* Following a lookup call for REMOVE, this removes the link from the
@@ -841,7 +1017,7 @@ diskfs_dirremove_hard (struct node *dp, struct dirstat *ds)
   err = dirblock_get_write_access (dp, ds->idx, 0, &blk);
   if (err)
     {
-      munmap ((caddr_t) ds->mapbuf, ds->mapextent);
+      dirstat_unmap (ds);
       return err;
     }
 
@@ -858,7 +1034,7 @@ diskfs_dirremove_hard (struct node *dp, struct dirstat *ds)
   diskfs_node_disknode (dp)->info.i_flags &= ~EXT2_BTREE_FL;
 
   err = dirblock_mark_dirty (blk, ds->mapbuf + ds->idx * DIRBLKSIZ);
-  munmap ((caddr_t) ds->mapbuf, ds->mapextent);
+  dirstat_unmap (ds);
   if (err)
     return err;
 
@@ -868,9 +1044,7 @@ diskfs_dirremove_hard (struct node *dp, struct dirstat *ds)
       && diskfs_node_disknode (dp)->dirents[ds->idx] != -1)
     diskfs_node_disknode (dp)->dirents[ds->idx]--;
 
-  diskfs_file_update (dp, diskfs_synchronous);
-
-  return 0;
+  return diskfs_file_update_error (dp, diskfs_synchronous);
 }
 
 
@@ -894,7 +1068,7 @@ diskfs_dirrewrite_hard (struct node *dp, struct node *np, struct dirstat *ds)
   err = dirblock_get_write_access (dp, ds->idx, 0, &blk);
   if (err)
     {
-      munmap ((caddr_t) ds->mapbuf, ds->mapextent);
+      dirstat_unmap (ds);
       return err;
     }
 
@@ -903,17 +1077,17 @@ diskfs_dirrewrite_hard (struct node *dp, struct node *np, struct dirstat *ds)
   diskfs_node_disknode (dp)->info.i_flags &= ~EXT2_BTREE_FL;
 
   err = dirblock_mark_dirty (blk, ds->mapbuf + ds->idx * DIRBLKSIZ);
-  munmap ((caddr_t) ds->mapbuf, ds->mapextent);
+  dirstat_unmap (ds);
   if (err)
     return err;
 
-  diskfs_file_update (dp, diskfs_synchronous);
-
-  return 0;
+  return diskfs_file_update_error (dp, diskfs_synchronous);
 }
 
 /* Tell if DP is an empty directory (has only "." and ".." entries).
-   This routine must be called from inside a catch_exception ().  */
+   Callers catch faults on the filemap walk (the disk-image
+   catch does not cover it); a torn entry fails safe to
+   non-empty instead of spinning on a zero rec_len.  */
 int
 diskfs_dirempty (struct node *dp, struct protid *cred)
 {
@@ -930,7 +1104,10 @@ diskfs_dirempty (struct node *dp, struct protid *cred)
   err = vm_map (mach_task_self (), &buf, dp->dn_stat.st_size, 0,
 		1, memobj, 0, 0, VM_PROT_READ, VM_PROT_READ, 0);
   mach_port_deallocate (mach_task_self (), memobj);
-  assert_backtrace (!err);
+  if (err)
+    /* No mapping to walk: fail safe to non-empty
+       rather than dereferencing a null buffer.  */
+    return 0;
 
   diskfs_set_node_atime (dp);
 
@@ -939,6 +1116,17 @@ diskfs_dirempty (struct node *dp, struct protid *cred)
        curoff += le16toh (entry->rec_len))
     {
       entry = (struct ext2_dir_entry_2 *) curoff;
+
+      /* Validate against the containing block, as the scan
+         does: a zero or oversized rec_len would spin here
+         on the node lock or walk out of the mapping.  A
+         torn block is not empty.  */
+      if (!dir_entry_valid (curoff,
+			    buf + (curoff - buf) / DIRBLKSIZ * DIRBLKSIZ))
+	{
+	  hit = 1;
+	  break;
+	}
 
       if (le32toh (entry->inode) != 0
 	  && (entry->name_len > 2
@@ -963,9 +1151,16 @@ diskfs_drop_dirstat (struct node *dp, struct dirstat *ds)
 {
   if (ds->type != LOOKUP)
     {
-      assert_backtrace (ds->mapbuf);
-      munmap ((caddr_t) ds->mapbuf, ds->mapextent);
-      ds->type = LOOKUP;
+      /* A fault mid-scan can leave ds in CREATE state (room
+	 found) with no mapping saved in it yet, because hard
+	 saves the mapping only on its normal tail.  There is
+	 nothing to unmap then: just reset to the ignored
+	 state.  The scan's own mapping leaks on such a fault,
+	 as with dirempty, which is preferable to aborting.  */
+      if (ds->mapbuf)
+	dirstat_unmap (ds);
+      else
+	ds->type = LOOKUP;
     }
   return 0;
 }
@@ -1003,10 +1198,10 @@ count_dirents (struct node *dp, block_t nb, char *buf)
 	return EIO;
     }
 
-  assert_backtrace (diskfs_node_disknode (dp)->dirents[nb] == -1
-	  || diskfs_node_disknode (dp)->dirents[nb] == count);
-  diskfs_node_disknode (dp)->dirents[nb] = count;
-  return 0;
+  /* Sole caller (get_directs) calls only for -1 blocks,
+     under the node lock, so a known count cannot disagree
+     here; reconcile anyway as a guard (see helper).  */
+  return dirents_reconcile (dp, nb, count);
 }
 
 /* Returned directory entries are aligned to blocks this many bytes long.
@@ -1111,11 +1306,17 @@ diskfs_get_directs (struct node *dp,
   else
     allocsize = round_page (bufsiz);
 
+  /* Set when this call allocated the reply buffer; the
+     fail label unmaps it (the caller does not claim it).
+     Volatile: the label is also reached on error returns
+     from below, so the store must not be optimized away.  */
+  volatile int ouralloc = 0;
   if (allocsize > *datacnt)
     {
       *data = mmap (0, allocsize, PROT_READ|PROT_WRITE, MAP_ANON, 0, 0);
       if (*data == MAP_FAILED)
 	return errno;
+      ouralloc = 1;
     }
 
   /* Set bufp appropriately */
@@ -1129,7 +1330,7 @@ diskfs_get_directs (struct node *dp,
 	  err = diskfs_node_rdwr (dp, buf, blkno * DIRBLKSIZ, DIRBLKSIZ,
 				  0, 0, &checklen);
 	  if (err)
-	    return err;
+	    goto fail;
 	  assert_backtrace (checklen == DIRBLKSIZ);
 	  bufvalid = 1;
 	}
@@ -1154,7 +1355,7 @@ diskfs_get_directs (struct node *dp,
 	  err = diskfs_node_rdwr (dp, buf, blkno * DIRBLKSIZ, DIRBLKSIZ,
 				  0, 0, &checklen);
 	  if (err)
-	    return err;
+	    goto fail;
 	  assert_backtrace (checklen == DIRBLKSIZ);
 	  bufvalid = 1;
 	  bufp = buf;
@@ -1227,7 +1428,8 @@ diskfs_get_directs (struct node *dp,
 			" offset: %zd",
 			dp->cache_id,
 			blkno * DIRBLKSIZ + bufp - buf);
-	  return EIO;
+	  err = EIO;
+	  goto fail;
 	}
 
       bufp += le16toh (entryp->rec_len);
@@ -1242,7 +1444,8 @@ diskfs_get_directs (struct node *dp,
 			" offset: %zd",
 			dp->cache_id,
 	      blkno * DIRBLKSIZ + bufp - buf - le16toh (entryp->rec_len));
-	  return EIO;
+	  err = EIO;
+	  goto fail;
 	}
     }
 
@@ -1259,4 +1462,9 @@ diskfs_get_directs (struct node *dp,
   *datacnt = datap - *data;
   *amt = i;
   return 0;
+
+ fail:
+  if (ouralloc)
+    munmap (*data, allocsize);
+  return err;
 }

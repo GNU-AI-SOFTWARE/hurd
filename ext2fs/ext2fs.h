@@ -71,6 +71,9 @@ typedef __u32 block_t;
 
 /* ---------------------------------------------------------------- */
 
+/* A pending modification range.  Entries in a pokel are sorted by
+   offset and coalesced (no overlaps); see pokel.c.  The next field is
+   unused with the array layout, kept only for the struct's shape. */
 struct poke
 {
   vm_offset_t offset;
@@ -80,7 +83,9 @@ struct poke
 
 struct pokel
 {
-  struct poke *pokes, *free_pokes;
+  struct poke *pokes;
+  int n_pokes;
+  int cap_pokes;
   pthread_spinlock_t lock;
   struct pager *pager;
   void *image;
@@ -94,7 +99,7 @@ void pokel_finalize (struct pokel *pokel);
 void pokel_add (struct pokel *pokel, void *loc, vm_size_t length);
 
 /* Sync all the modified pieces of disk */
-void pokel_sync (struct pokel *pokel, int wait);
+error_t pokel_sync (struct pokel *pokel, int wait);
 
 /* Flush (that is, drop on the ground) all pending pokes in POKEL.  */
 void pokel_flush (struct pokel *pokel);
@@ -121,6 +126,9 @@ void pokel_inherit (struct pokel *pokel, struct pokel *from);
 extern int test_bit (unsigned num, unsigned char *bitmap);
 extern int set_bit (unsigned num, unsigned char *bitmap);
 extern int clear_bit (unsigned num, unsigned char *bitmap);
+extern unsigned long count_bits_and_clear_range (unsigned num,
+						 unsigned long count,
+						 unsigned char *bitmap);
 
 #if defined(__USE_EXTERN_INLINES) || defined(EXT2FS_DEFINE_EI)
 /* Returns TRUE if bit NUM is set in BITMAP.  */
@@ -150,6 +158,67 @@ clear_bit (unsigned num, unsigned char *bitmap)
   uint32_t *const bw = (uint32_t *) bitmap + (num >> 5);
   const uint_fast32_t mask = 1U << (num & 31);
   return (*bw & mask) ? (*bw &= ~mask, mask) : 0;
+}
+
+/* Word-parallel range clear: COUNT bits starting at
+   NUM, returning how many were set --
+   the number the caller must add to its free count, or subtract
+   from its busy/reserved count, in one step instead of per bit.
+   Middle words are bulk-assigned, edge words masked, so a large
+   free/truncate run is O(count/32) word ops plus one popcount pass
+   instead of O(count) bit ops with per-bit counter updates under
+   global_lock.  NOT atomic, like set_bit/clear_bit: the caller
+   holds the serializing lock. */
+EXT2FS_EI unsigned long
+count_bits_and_clear_range (unsigned num, unsigned long count,
+			    unsigned char *bitmap)
+{
+  uint32_t *bw = (uint32_t *) bitmap + (num >> 5);
+  unsigned long nset = 0;
+  unsigned start_bit = num & 31;
+
+  if (!count)
+    return 0;
+
+  /* Head word: bits [start_bit, min(32, count)). */
+  {
+    unsigned long head = count < (32 - start_bit) ? count : (32 - start_bit);
+    uint_fast32_t mask = (head == 32 ? 0xffffffffU
+				    : ((1U << head) - 1U) << start_bit);
+    uint_fast32_t old = *bw;
+    uint_fast32_t cleared = old & mask;
+
+    nset += __builtin_popcount (cleared);
+    *bw = old & ~mask;
+    count -= head;
+    if (!count)
+      return nset;
+    bw++;
+  }
+
+  /* Middle words: whole words inside the range. */
+  while (count >= 32)
+    {
+      uint_fast32_t old = *bw;
+
+      nset += __builtin_popcount (old);
+      *bw = 0;
+      bw++;
+      count -= 32;
+    }
+
+  /* Tail word: low COUNT bits. */
+  if (count)
+    {
+      uint_fast32_t mask = (1U << count) - 1U;
+      uint_fast32_t old = *bw;
+      uint_fast32_t cleared = old & mask;
+
+      nset += __builtin_popcount (cleared);
+      *bw = old & ~mask;
+    }
+
+  return nset;
 }
 #endif /* Use extern inlines.  */
 
@@ -244,6 +313,10 @@ extern int disk_cache_blocks;
 #define DC_UNTOUCHED	0x02	/* Not touched by disk_pager_read_paged
 				   or disk_cache_block_ref.  */
 #define DC_FIXED	0x04	/* Must not be re-associated.  */
+#define DC_DEFERRED	0x08	/* On the deferred (parked) list.
+				   Membership bit: list presence is
+				   otherwise only testable by walking
+				   the list after the list link. */
 
 /* Flags that forbid re-association of page.  DC_UNTOUCHED is included
    because this flag is used only when page is already to be
@@ -417,7 +490,7 @@ extern unsigned long groups_count;	/* Number of groups in the fs */
 
 /* ---------------------------------------------------------------- */
 
-extern pthread_spinlock_t node_to_page_lock;
+extern pthread_mutex_t node_to_page_lock;
 
 extern pthread_spinlock_t generation_lock;
 extern unsigned long next_generation;
@@ -461,19 +534,30 @@ boffs_ptr (off_t offset)
   return ptr;
 }
 
-/* pointer to in-memory block --> byte offset on disk */
+/* pointer to in-memory block --> byte offset on disk
+
+   Lock-free slot->block read.  Every caller holds a disk-cache
+   reference on PTR's slot (via disk_cache_block_ref/dino_ref or an
+   explicit disk_cache_block_ref_ptr), and a referenced slot cannot
+   be re-associated: pop only hands out ref_count==0 slots, so the
+   block field is stable for the caller's lifetime.  The old code
+   took disk_cache_lock (and the ihash was never even consulted:
+   the slot index comes from the pointer arithmetic) on every poke
+   and journal reservation -- the hottest metadata paths.  The
+   DC_FIXED superblock/group slots are likewise immutable once
+   mapped.  block_t is a naturally aligned 32-bit load, so the read
+   itself cannot tear.  Callers without a reference must not use
+   this: the value could name the previous occupant of the slot. */
 EXT2FS_EI off_t
 bptr_offs (void *ptr)
 {
   vm_offset_t mem_offset = (char *)ptr - (char *)disk_cache;
   off_t offset;
   assert_backtrace (mem_offset < disk_cache_size);
-  pthread_mutex_lock (&disk_cache_lock);
   offset = (off_t) disk_cache_info[boffs_block (mem_offset)].block
     << log2_block_size;
   assert_backtrace (offset || mem_offset < block_size);
   offset += mem_offset % block_size;
-  pthread_mutex_unlock (&disk_cache_lock);
   ext2_debug ("(%p) = %lld", ptr, offset);
   return offset;
 }
@@ -552,7 +636,7 @@ void ext2_recover_orphan_list (void);
 
 /* What to lock if changing global data data (e.g., the superblock or block
    group descriptors or bitmaps).  */
-extern pthread_spinlock_t global_lock;
+extern pthread_mutex_t global_lock;
 
 /* Where to record such changes.  */
 extern struct pokel global_pokel;
@@ -569,11 +653,11 @@ extern pthread_spinlock_t modified_global_blocks_lock;
    implementation is provided in 'xinl.c'.  */
 extern int global_block_modified (block_t block);
 extern void record_global_poke (void *ptr);
-extern void sync_global_ptr (void *bptr, int wait);
+extern error_t sync_global_ptr (void *bptr, int wait);
 extern void flush_global_ptr (void *ptr, int wait);
 extern void record_indir_poke (struct node *node, void *ptr);
-extern void sync_global (int wait);
-extern void pokel_sync_or_release (struct pokel *pokel, int wait);
+extern error_t sync_global (int wait);
+extern error_t pokel_sync_or_release (struct pokel *pokel, int wait);
 extern void alloc_sync (struct node *np);
 
 #if defined(__USE_EXTERN_INLINES) || defined(EXT2FS_DEFINE_EI)
@@ -602,12 +686,16 @@ global_block_modified (block_t block)
     return 1;
 }
 
-/* This records a modification to a non-file block.  */
+/* This records a modification to a non-file block.  PTR points
+   into a disk-cache slot the caller already holds a reference on,
+   so the slot base is pointer arithmetic alone: no block->slot
+   ihash round-trip (bptr_offs then bptr) is needed. */
 EXT2FS_EI void
 record_global_poke (void *ptr)
 {
   block_t block = boffs_block (bptr_offs (ptr));
-  void *block_ptr = bptr (block);
+  void *block_ptr = (char *) disk_cache
+    + (boffs_block ((char *) ptr - (char *) disk_cache) << log2_block_size);
   journal_mark_dirty_current (block);
   ext2_debug ("(%p = %p)", ptr, block_ptr);
 #ifdef EXT2FS_DEBUG
@@ -617,26 +705,28 @@ record_global_poke (void *ptr)
   pokel_add (&global_pokel, block_ptr, block_size);
 }
 
-/* This syncs a modification to a non-file block.  */
-EXT2FS_EI void
+/* This syncs a modification to a non-file block. */
+EXT2FS_EI error_t
 sync_global_ptr (void *ptr, int wait)
 {
   block_t block = boffs_block (bptr_offs (ptr));
-  void *block_ptr = bptr (block);
+  void *block_ptr = (char *) disk_cache
+    + (boffs_block ((char *) ptr - (char *) disk_cache) << log2_block_size);
   journal_mark_dirty_current (block);
   ext2_debug ("(%p -> %u)", ptr, block);
   global_block_modified (block);
   _disk_cache_block_deref (block_ptr);
-  pager_sync_some (diskfs_disk_pager,
-		   block_ptr - disk_cache, block_size, wait);
+  return pager_sync_some (diskfs_disk_pager,
+			  block_ptr - disk_cache, block_size, wait);
 }
 
-/* This drops data of non-file block.  */
+/* This drops data of non-file block. */
 EXT2FS_EI void
 flush_global_ptr (void *ptr, int wait)
 {
   block_t block = boffs_block (bptr_offs (ptr));
-  void *block_ptr = bptr (block);
+  void *block_ptr = (char *) disk_cache
+    + (boffs_block ((char *) ptr - (char *) disk_cache) << log2_block_size);
   ext2_debug ("(%p -> %u)", ptr, block);
   _disk_cache_block_deref (block_ptr);
   pager_flush_some (diskfs_disk_pager,
@@ -649,7 +739,8 @@ EXT2FS_EI void
 record_indir_poke (struct node *node, void *ptr)
 {
   block_t block = boffs_block (bptr_offs (ptr));
-  void *block_ptr = bptr (block);
+  void *block_ptr = (char *) disk_cache
+    + (boffs_block ((char *) ptr - (char *) disk_cache) << log2_block_size);
   journal_mark_dirty_current (block);
   ext2_debug ("(%llu, %p)", node->cache_id, ptr);
 #ifdef EXT2FS_DEBUG
@@ -661,23 +752,25 @@ record_indir_poke (struct node *node, void *ptr)
 
 /* ---------------------------------------------------------------- */
 
-EXT2FS_EI void
+EXT2FS_EI error_t
 sync_global (int wait)
 {
   ext2_debug ("%d", wait);
-  pokel_sync (&global_pokel, wait);
+  return pokel_sync (&global_pokel, wait);
 }
 
 /* Write POKEL's blocks home, or with a journal just release them: a
    commit makes them durable and checkpointing writes them home, so
    syncing their pages would only have the journal intercept them.  */
-EXT2FS_EI void
+EXT2FS_EI error_t
 pokel_sync_or_release (struct pokel *pokel, int wait)
 {
   if (ext2_journal)
-    pokel_flush (pokel);
-  else
-    pokel_sync (pokel, wait);
+    {
+      pokel_flush (pokel);
+      return 0;
+    }
+  return pokel_sync (pokel, wait);
 }
 
 /* Sync all allocation information and node NP if diskfs_synchronous.

@@ -22,6 +22,9 @@
 
 #include <mach.h>
 #include <hurd.h>
+#include <hurd/sigpreempt.h>
+#include <signal.h>
+#include <errno.h>
 #include <sys/mman.h>
 #include <hurd/ports.h>
 #include <hurd/fshelp.h>
@@ -184,6 +187,89 @@ diskfs_journal_end_transaction (diskfs_transaction_t *txn,
 
 /* Bits the user is permitted to set with io_*_openmodes */
 #define HONORED_STATE_MODES (O_APPEND|O_ASYNC|O_FSYNC|O_NONBLOCK|O_NOATIME)
+
+/* Run CALL (a direnter/dirremove/dirrewrite hard edit) under a
+   fault catch.  The edit dereferences ds->entry inside the
+   dirsearch mapping with no preemptor of its own, so a fault
+   there must fail the operation with EIO, not kill the
+   translator.  On a caught fault, give up any journal
+   reservation the edit took but never handed over and drop
+   the dirstat (outside the catching code); a fault past
+   hand-over is reported like any other hard error and not
+   undone: the caller's transaction stops without
+   committing, but bytes already written into the live
+   mapping are not rolled back.  A completed flag tells a
+   genuine fault (CALL never returned) apart from a real
+   hard error returned by CALL (ENOSPC, or even EIO from a
+   nested operation), so the latter is never misclassified
+   as a caught fault.  Stores the result in ERR.  */
+#define diskfs_catch_hard(err, call, dp, ds)				\
+  do {									\
+    error_t herr_ = 0;							\
+    int completed_ = 0;							\
+    error_t operate_ (struct hurd_signal_preemptor *pe)			\
+      {									\
+	(void) pe;							\
+	herr_ = (call);							\
+	completed_ = 1;							\
+	return herr_;							\
+      }									\
+    sigset_t mask_;							\
+    sigemptyset (&mask_);						\
+    sigaddset (&mask_, SIGSEGV);					\
+    sigaddset (&mask_, SIGBUS);						\
+    err = hurd_catch_signal (mask_, 0, ~0UL, &operate_, SIG_ERR);	\
+    if (!completed_)							\
+      {									\
+	/* Faulted mid-edit: fail the operation with EIO.  */		\
+	diskfs_journal_abandon_dirblock ();				\
+	diskfs_drop_dirstat (dp, ds);					\
+	err = EIO;							\
+      }									\
+    else								\
+      err = herr_;							\
+  } while (0)
+
+/* Run diskfs_dirempty on DP under a fault catch: the walk
+   dereferences a fresh filemap with no preemptor of its own,
+   so a pagein failure must fail safe to non-empty (return 0)
+   instead of killing the caller under the node lock.  The
+   -1 seed survives only when the walk faulted before
+   returning; hurd_catch_signal's return is not trusted under
+   either semantics, so it is ignored here.  A fault mid-walk
+   may leak the implementation's mapping; that is preferable
+   to dying.  Returns diskfs_dirempty's result, or 0 on a
+   caught fault. */
+static inline int
+diskfs_dirempty_catch (struct node *dp, struct protid *cred)
+{
+  int empty = -1;
+  error_t operate (struct hurd_signal_preemptor *pe)
+    {
+      (void) pe;
+      empty = diskfs_dirempty (dp, cred);
+      return 0;
+    }
+  sigset_t mask;
+  sigemptyset (&mask);
+  sigaddset (&mask, SIGSEGV);
+  sigaddset (&mask, SIGBUS);
+  (void) hurd_catch_signal (mask, 0, ~0UL, &operate, SIG_ERR);
+  return empty > 0;
+}
+
+/* Fold a diskfs_file_update_error failure into ERR, keeping
+   the first error seen: a primary error (a failed lookup,
+   rename step, or write) is never masked by a secondary
+   writeback failure, and a deferred sync error never masks
+   a later one.  WAIT is passed through (usually
+   diskfs_synchronous, or 1 for a mandatory writeback). */
+static inline void
+diskfs_note_update_error (error_t *errp, struct node *np, int wait)
+{
+  if (!*errp)
+    *errp = diskfs_file_update_error (np, wait);
+}
 
 /* Bits that are turned off after open */
 #define OPENONLY_STATE_MODES \

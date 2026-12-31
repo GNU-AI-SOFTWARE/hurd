@@ -83,14 +83,14 @@ pager_get_upi (struct pager *p);
 
 /* Sync data from pager PAGER to backing store; wait for
    all the writes to complete iff WAIT is set. */
-void
+error_t
 pager_sync (struct pager *pager,
 	    int wait);
 
 /* Sync some data (starting at START, for LEN bytes) from pager PAGER
    to backing store.  Wait for all the writes to complete iff WAIT is
    set.  */
-void
+error_t
 pager_sync_some (struct pager *pager,
 		 vm_address_t start,
 		 vm_size_t len,
@@ -98,14 +98,14 @@ pager_sync_some (struct pager *pager,
 
 /* Flush data from the kernel for pager PAGER and force any pending
    delayed copies.  Wait for all pages to be flushed iff WAIT is set. */
-void
+error_t
 pager_flush (struct pager *pager,
 	     int wait);
 
 
 /* Flush some data (starting at START, for LEN bytes) for pager PAGER
    from the kernel.  Wait for all pages to be flushed iff WAIT is set.  */
-void
+error_t
 pager_flush_some (struct pager *pager,
 		  vm_address_t start,
 		  vm_size_t len,
@@ -114,7 +114,7 @@ pager_flush_some (struct pager *pager,
 /* Flush data from the kernel for pager PAGER and force any pending
    delayed copies.  Wait for all pages to be flushed iff WAIT is set.
    Have the kernel write back modifications.  */
-void
+error_t
 pager_return (struct pager *pager,
 	      int wait);
 
@@ -122,7 +122,7 @@ pager_return (struct pager *pager,
 /* Flush some data (starting at START, for LEN bytes) for pager PAGER
    from the kernel.  Wait for all pages to be flushed iff WAIT is set.  
    Have the kernel write back modifications. */
-void
+error_t
 pager_return_some (struct pager *pager,
 		   vm_address_t start,
 		   vm_size_t len,
@@ -171,6 +171,31 @@ pager_shutdown (struct pager *pager);
    this will be deleted when the kernel interface is fixed.  */
 error_t
 pager_get_error (struct pager *p, vm_address_t addr);
+
+/* Signal-context variant of pager_get_error: never blocks and
+   never allocates (trylock, no pagemap growth; a
+   contended or out-of-range page reads as no recorded error).  For
+   use from fault handlers, where blocking on the interlock would
+   stall the exception reply and growing the pagemap would allocate
+   in signal context. */
+error_t
+pager_peek_error (struct pager *p, vm_address_t addr);
+
+/* Report an unexpected pager fault from signal-handler context;
+   implemented in pager-memcpy.c.  Avoids error()/stdio stream locks,
+   which the faulting thread may already hold and which would
+   self-deadlock the handler: formats into a stack buffer with
+   snprintf and writes with write(2).  snprintf is not on the POSIX
+   async-signal-safe list, but it performs no allocation and takes
+   no locks, so in practice it cannot block on the faulting thread;
+   Reports are rate-limited process-wide
+   for the non-fatal callers; pass FORCE nonzero to always emit (the
+   disk-pager no-catch path before _exit).  Provided for the disk
+   pager in libdiskfs, which is a libpager client and faults in
+   signal context the same way. */
+void
+pager_fault_log (const char *func, unsigned long addr, unsigned int code,
+		 int force);
 
 /* Try to copy *SIZE bytes between the region OTHER points to
    and the region at OFFSET in the pager indicated by PAGER and MEMOBJ.

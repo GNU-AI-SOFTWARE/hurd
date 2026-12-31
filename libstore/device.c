@@ -74,17 +74,24 @@ dev_write (struct store *store, store_offset_t addr,
            size_t len, size_t *amount)
 {
   recnum_t recnum = addr;
-  error_t err;
-  int amount_r;
+  error_t raw;
+  int amount_r = 0;
 
   if (recnum != addr)
-    return EOVERFLOW;
+    {
+      *amount = 0;
+      return EOVERFLOW;
+    }
 
-  err = dev_error (device_write (store->port, 0, addr,
-					 (io_buf_ptr_t)buf, len,
-					 &amount_r));
-  *amount = amount_r;
-  return err;
+  raw = device_write (store->port, 0, addr, (io_buf_ptr_t)buf, len,
+		      &amount_r);
+  /* device_write returns before storing its output on send failure;
+     report no progress instead of stack garbage.  */
+  if (raw || amount_r < 0)
+    *amount = 0;
+  else
+    *amount = (size_t) amount_r > len ? len : (size_t) amount_r;
+  return dev_error (raw);
 }
 
 static error_t
@@ -126,6 +133,12 @@ dopen (const char *name, device_t *device, int *mod_flags)
   char *pos;
   char *master;
   char *rest;
+  /* The name to ask the kernel device master for.  For a "@master:device"
+     spec this is the plain device name, so that a spec written for a
+     translator-provided device server (the rumpdisk convention
+     "@/dev/disk:wd0") can still reach a driver that announces its disk to
+     the device master itself (rumpdisk, virtio-blk, ...).  */
+  const char *master_name = name;
 
   /* Parse @master:/dev/hello */
   if ( (name[0] == '@') && (pos = strchr (name, ':')) )
@@ -135,6 +148,7 @@ dopen (const char *name, device_t *device, int *mod_flags)
 	return errno;
 
       rest = pos+1;
+      master_name = rest;
 
       if (*mod_flags & STORE_HARD_READONLY)
 	{
@@ -182,13 +196,13 @@ dopen (const char *name, device_t *device, int *mod_flags)
       if (! err)
 	{
 	  if (*mod_flags & STORE_HARD_READONLY)
-	    err = device_open (dev_master, D_READ, (char *)name, device);
+	    err = device_open (dev_master, D_READ, (char *)master_name, device);
 	  else
 	    {
-	      err = device_open (dev_master, D_WRITE | D_READ, (char *)name, device);
+	      err = device_open (dev_master, D_WRITE | D_READ, (char *)master_name, device);
 	      if (err == ED_READ_ONLY)
 		{
-		  err = device_open (dev_master, D_READ, (char *)name, device);
+		  err = device_open (dev_master, D_READ, (char *)master_name, device);
 		  if (! err)
 		    *mod_flags |= STORE_HARD_READONLY;
 		}

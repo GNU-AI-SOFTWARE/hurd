@@ -47,9 +47,12 @@ try_rename (struct protid *fromcred,
   if (! tocred)
     return EXDEV;
 
-  if (!strcmp (fromname, ".") || !strcmp (fromname, "..")
-   || !strcmp (toname,   ".") || !strcmp (toname,   ".."))
-    return EINVAL;
+  /* Validate before diskfs_lookup strips trailing slashes in place.  */
+  err = diskfs_validate_name (fromname);
+  if (!err)
+    err = diskfs_validate_name (toname);
+  if (err)
+    return err;
 
   if (tocred->po->shadow_root != fromcred->po->shadow_root)
     /* Same translator, but in different shadow trees.  */
@@ -88,15 +91,15 @@ try_rename (struct protid *fromcred,
       err = diskfs_rename_dir (fdp, fnp, fromname, tdp, toname, fromcred,
 			       tocred, excl);
       pthread_mutex_lock (&fdp->lock);
-      diskfs_file_update (fdp, diskfs_synchronous);
+      diskfs_note_update_error (&err, fdp, diskfs_synchronous);
       pthread_mutex_unlock (&fdp->lock);
 
       pthread_mutex_lock (&fnp->lock);
-      diskfs_file_update (fnp, diskfs_synchronous);
+      diskfs_note_update_error (&err, fnp, diskfs_synchronous);
       pthread_mutex_unlock (&fnp->lock);
 
       pthread_mutex_lock (&tdp->lock);
-      diskfs_file_update (tdp, diskfs_synchronous);
+      diskfs_note_update_error (&err, tdp, diskfs_synchronous);
       pthread_mutex_unlock (&tdp->lock);
 
       diskfs_nrele (fnp);

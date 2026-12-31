@@ -27,6 +27,9 @@
 #include <mach/gnumach.h>
 #include <mach/vm_param.h>
 #include <mach_init.h>
+#include <stdlib.h>
+#include <sys/resource.h>
+#include "wire.h"
 
 /* Wire down all memory currently allocated at START for LEN bytes;
    host_priv is the privileged host port. */
@@ -125,6 +128,12 @@ wire_segment (vm_address_t start,
   return err;
 }
 
+/* Sane bounds for the HURD_WIRED_SIGNAL_STACK_SIZE override: at least
+   64 KiB (a usable signal stack) and at most 1 GiB (RLIMIT_STACK is not
+   meant to pin gigabytes on a wired task).  */
+#define WIRED_STACK_MIN (64UL * 1024)
+#define WIRED_STACK_MAX (1UL << 30)
+
 /* Wire down all the text and data (including from shared libraries)
    for the current program. */
 error_t
@@ -132,6 +141,31 @@ wire_task_self (void)
 {
   mach_port_t host, device;
   error_t err;
+  vm_size_t keep = WIRED_SIGNAL_STACK_SIZE;
+  const char *env = getenv ("HURD_WIRED_SIGNAL_STACK_SIZE");
+  if (env != NULL)
+    {
+      char *end = NULL;
+      unsigned long v = strtoul (env, &end, 0);
+      if (end != env && v > 0)
+        {
+          if (v < WIRED_STACK_MIN)
+            v = WIRED_STACK_MIN;
+          else if (v > WIRED_STACK_MAX)
+            v = WIRED_STACK_MAX;
+          keep = (vm_size_t) v;
+        }
+    }
+
+  /* The Hurd signal thread is created with default pthread attributes,
+     so its stack size comes from RLIMIT_STACK.  Lower it for wired tasks
+     so the (auto-wired) signal thread pins only KEEP bytes instead of
+     the 8 MiB default.  Non-wired tasks are unaffected.  */
+  {
+    struct rlimit rl;
+    rl.rlim_cur = rl.rlim_max = keep;
+    (void) setrlimit (RLIMIT_STACK, &rl);
+  }
 
   err = get_privileged_ports (&host, &device);
   if (err)

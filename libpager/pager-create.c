@@ -18,6 +18,9 @@
 #include "priv.h"
 
 struct port_class *_pager_class;
+__thread enum pager_lookup_failure _pager_lookup_failure
+  = PAGER_LOOKUP_INVALID;
+__thread int _pager_request_from_pager_port;
 
 static struct pager *
 _pager_create (size_t size,
@@ -42,8 +45,11 @@ _pager_create (size_t size,
   p->notify_on_evict = notify_on_evict;
   p->memobjcntl = MACH_PORT_NULL;
   p->memobjname = MACH_PORT_NULL;
+  p->next_seqno = 0;
   p->noterm = 0;
   p->termwaiting = 0;
+  p->incarnation = 0;
+  p->terminated = ~0U;
   p->pagemap = 0;
   p->pagemapsize = 0;
 

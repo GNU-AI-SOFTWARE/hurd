@@ -25,12 +25,13 @@ diskfs_S_file_syncfs (struct protid *cred,
 		      int wait,
 		      int dochildren)
 {
+  error_t err = 0;
+
   if (!cred)
     return EOPNOTSUPP;
 
   if (dochildren)
     {
-      error_t err;
       char *n = NULL;
       size_t n_len = 0;
       mach_port_t *c;
@@ -42,11 +43,14 @@ diskfs_S_file_syncfs (struct protid *cred,
       free(n);
 
       for (i = 0; i < c_count; i++)
-	fsys_syncfs (c[i], wait, 1);
+	{
+	  error_t cerr = fsys_syncfs (c[i], wait, 1);
+
+	  if (cerr && !err)
+	    err = cerr;
+	}
 
       free(c);
-      if (err)
-	return err;
     }
 
   if (diskfs_synchronous)
@@ -54,9 +58,28 @@ diskfs_S_file_syncfs (struct protid *cred,
 
   if (! diskfs_readonly)
     {
-      diskfs_sync_everything (wait);
-      diskfs_set_hypermetadata (wait, 0);
+      /* First error wins: a child translator failure recorded above
+	 must not be overwritten by a successful sync of this
+	 filesystem.  The local sync and its superblock write always
+	 run, even when a child failed: the children here are this
+	 filesystem's own translators, and a child that cannot sync
+	 (EOPNOTSUPP from one without storage, say) must not leave our
+	 superblock counts stale on disk. */
+      error_t serr = diskfs_sync_everything (wait);
+
+      if (serr && !err)
+	err = serr;
+
+      /* Flush the superblock (free counts, wtime) and pokes even on
+	 error: with clean=0 this clears VALID_FS instead of leaving
+	 the old (possibly set) flag over a failed sync, which is the
+	 safe state, and the counts reach disk either way. */
+      error_t herr = diskfs_set_hypermetadata (wait, 0);
+      if (herr && !err)
+	err = herr;
+      if (err)
+	return err;
     }
 
-  return 0;
+  return err;
 }

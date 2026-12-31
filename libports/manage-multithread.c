@@ -108,9 +108,22 @@ ports_manage_port_operations_multithread (struct port_bucket *bucket,
 {
   /* totalthreads is the number of total threads created.  nreqthreads
      is the number of threads not currently servicing any client.  The
-     initial values account for the main thread.  */
+     initial values account for the main thread.  The counters are
+     updated with atomic operations, but the two check-and-act
+     sequences (spawn when the last receiver leaves, retire when
+     idle) are serialized with count_lock: relaxed atomics alone let
+     two receivers both miss the zero check (leaving the set with no
+     listener) or both retire past it.  Single-counter updates and
+     loads (the per-request increment, the create-failure rollback,
+     the master-thread total check) stay unlocked: no decision
+     spans them.  A mutex, not a spinlock: the critical sections
+     are a few instructions, but a holder descheduled mid-section
+     (its RPC timed out) leaves waiters spinning on a core they
+     cannot use; the mutex parks them in the kernel wait queue
+     instead, where a wedged holder is also visible. */
   unsigned int totalthreads = 1;
   unsigned int nreqthreads = 1;
+  pthread_mutex_t count_lock = PTHREAD_MUTEX_INITIALIZER;
 
   pthread_attr_t attr;
 
@@ -137,29 +150,48 @@ ports_manage_port_operations_multithread (struct port_bucket *bucket,
         .msgt_unused = 0
       };
 
-      if (__atomic_sub_fetch (&nreqthreads, 1, __ATOMIC_RELAXED) == 0)
-	/* No thread would be listening for requests, spawn one. */
-	{
-	  pthread_t pthread_id;
-	  error_t err;
+      /* Claim this receiver slot.  If it was the last one listening,
+	 spawn a replacement before servicing the request, so the set
+	 always has a thread in the receive.  The decrement, the zero
+	 check, and the reservation of the replacement must be atomic
+	 with respect to other receivers entering and retiring,
+	 hence count_lock; the create itself runs unlocked. */
+      {
+	int spawn = 0;
 
-	  __atomic_add_fetch (&totalthreads, 1, __ATOMIC_RELAXED);
-	  __atomic_add_fetch (&nreqthreads, 1, __ATOMIC_RELAXED);
+	pthread_mutex_lock (&count_lock);
+	if (__atomic_sub_fetch (&nreqthreads, 1, __ATOMIC_RELAXED) == 0)
+	  {
+	    __atomic_add_fetch (&totalthreads, 1, __ATOMIC_RELAXED);
+	    __atomic_add_fetch (&nreqthreads, 1, __ATOMIC_RELAXED);
+	    spawn = 1;
+	  }
+	pthread_mutex_unlock (&count_lock);
 
-	  err = pthread_create (&pthread_id, &attr, thread_function, NULL);
-	  if (!err)
-	    pthread_detach (pthread_id);
-	  else
-	    {
-	      __atomic_sub_fetch (&totalthreads, 1, __ATOMIC_RELAXED);
-	      __atomic_sub_fetch (&nreqthreads, 1, __ATOMIC_RELAXED);
-	      /* There is not much we can do at this point.  The code
-		 and design of the Hurd servers just don't handle
-		 thread creation failure.  */
-	      errno = err;
-	      perror ("pthread_create");
-	    }
-	}
+	if (spawn)
+	  {
+	    pthread_t pthread_id;
+	    error_t err;
+
+	    err = pthread_create (&pthread_id, &attr, thread_function, NULL);
+	    if (!err)
+	      pthread_detach (pthread_id);
+	    else
+	      {
+		/* Undo the tentative reservation.  Two independent
+		   decrements, no decision between them, so no lock:
+		   a concurrent spawn or retire only moves the
+		   counters further from the values being undone. */
+		__atomic_sub_fetch (&totalthreads, 1, __ATOMIC_RELAXED);
+		__atomic_sub_fetch (&nreqthreads, 1, __ATOMIC_RELAXED);
+		/* There is not much we can do at this point.  The code
+		   and design of the Hurd servers just don't handle
+		   thread creation failure.  */
+		errno = err;
+		perror ("pthread_create");
+	      }
+	  }
+      }
 
       /* Fill in default response. */
       outp->Head.msgh_bits
@@ -203,13 +235,27 @@ ports_manage_port_operations_multithread (struct port_bucket *bucket,
 	    }
 	  else
 	    {
-	      mach_port_seqno_t cancel_threshold =
-		__atomic_load_n (&pi->cancel_threshold, __ATOMIC_SEQ_CST);
-
-	      if (inp->msgh_seqno < cancel_threshold)
-		hurd_thread_cancel (link.thread);
-
-	      status = demuxer (inp, outheadp);
+	      /* Do not cancel at entry based on cancel_threshold.
+		 Sequence numbers come from this port's own delivery
+		 counter, so any request queued before an interrupt
+		 compares below the threshold -- including live ones
+		 from clients that never interrupted.  Cancelling
+		 those handlers before they run hangs their clients;
+		 dead clients are still covered by the notification
+		 machinery, and interrupt_operation still records via
+		 _ports_record_interruption. */
+	      /* Serve with cancellation disabled: handlers hold
+		 locks across waits, so exiting inside strands
+		 them.  hurd_thread_cancel still aborts an
+		 in-flight RPC to EINTR; only a flag surviving
+		 the handler defers to the next receive. */
+	      {
+		int cancel_state;
+		pthread_setcancelstate (PTHREAD_CANCEL_DISABLE,
+					&cancel_state);
+		status = demuxer (inp, outheadp);
+		pthread_setcancelstate (cancel_state, NULL);
+	      }
 	      ports_end_rpc (pi, &link);
 	    }
 	  ports_port_deref (pi);
@@ -267,18 +313,33 @@ ports_manage_port_operations_multithread (struct port_bucket *bucket,
 
       if (master)
 	{
+	  /* Single load, no compound action: no lock needed.
+	     A thread spawned or retired just after this read
+	     only delays the master's exit by one timeout. */
 	  if (__atomic_load_n (&totalthreads, __ATOMIC_RELAXED) != 1)
 	    goto startover;
 	}
       else
 	{
+	  /* Retire only if another thread remains listening.  The
+	     check and the decrement must be atomic (see the spawn
+	     side): two retirees racing past a relaxed zero check
+	     could both leave, stranding the set with no listener. */
+	  int retire = 0;
+
+	  pthread_mutex_lock (&count_lock);
 	  if (__atomic_sub_fetch (&nreqthreads, 1, __ATOMIC_RELAXED) == 0)
+	    /* No other thread is listening for requests, continue. */
+	    __atomic_add_fetch (&nreqthreads, 1, __ATOMIC_RELAXED);
+	  else
 	    {
-	      /* No other thread is listening for requests, continue. */
-	      __atomic_add_fetch (&nreqthreads, 1, __ATOMIC_RELAXED);
-	      goto startover;
+	      __atomic_sub_fetch (&totalthreads, 1, __ATOMIC_RELAXED);
+	      retire = 1;
 	    }
-	  __atomic_sub_fetch (&totalthreads, 1, __ATOMIC_RELAXED);
+	  pthread_mutex_unlock (&count_lock);
+
+	  if (!retire)
+	    goto startover;
 	}
       _ports_thread_offline (&bucket->threadpool, &thread);
       return NULL;

@@ -121,16 +121,86 @@ rsv_map_ready (unsigned long block_group)
   return overlay_ready (&rsv_maps, &rsv_counts, block_group);
 }
 
-/* Mark bit BIT of group BLOCK_GROUP busy.  busy_map_ready must have
-   succeeded for the group.  */
-static void
-mark_busy (unsigned long block_group, unsigned long bit)
+/* Clear COUNT bits starting at BIT in BH (the block bitmap) and
+   mark exactly the cleared bits busy in group BLOCK_GROUP's busy
+   map, word by word.  Returns how many bits were set (cleared).
+   Marking only the cleared bits -- not the whole range -- matters:
+   bits that were already free (a double-free) must not become
+   busy, or the allocator would hand them out again only after the
+   journal release, hiding the corruption.  busy_map_ready must
+   have succeeded when HOLD is set; when HOLD is clear the busy map
+   is untouched and this is a plain range clear. */
+static unsigned long
+clear_range_and_mark_busy (unsigned long block_group, unsigned long bit,
+			   unsigned long count, unsigned char *bh, int hold)
 {
-  if (!set_bit (bit, busy_maps[block_group]))
+  uint32_t *bw = (uint32_t *) bh + (bit >> 5);
+  uint32_t *busy = hold ? (uint32_t *) busy_maps[block_group] + (bit >> 5)
+			: NULL;
+  unsigned long nset = 0;
+  unsigned start_bit = bit & 31;
+
+  if (!count)
+    return 0;
+
+  {
+    unsigned long head = count < (32 - start_bit) ? count : (32 - start_bit);
+    uint_fast32_t mask = (head == 32 ? 0xffffffffU
+				    : ((1U << head) - 1U) << start_bit);
+    uint_fast32_t cleared = *bw & mask;
+
+    nset += __builtin_popcount (cleared);
+    *bw &= ~mask;
+    if (busy)
+      {
+	unsigned long newly = __builtin_popcount (cleared & ~*busy);
+	*busy |= cleared;
+	busy_counts[block_group] += newly;
+	busy_total += newly;
+      }
+    count -= head;
+    if (!count)
+      return nset;
+    bw++;
+    if (busy)
+      busy++;
+  }
+
+  while (count >= 32)
     {
-      busy_counts[block_group]++;
-      busy_total++;
+      uint_fast32_t cleared = *bw;
+
+      nset += __builtin_popcount (cleared);
+      *bw = 0;
+      if (busy)
+	{
+	  unsigned long newly = __builtin_popcount (cleared & ~*busy);
+	  *busy |= cleared;
+	  busy_counts[block_group] += newly;
+	  busy_total += newly;
+	  busy++;
+	}
+      bw++;
+      count -= 32;
     }
+
+  if (count)
+    {
+      uint_fast32_t mask = (1U << count) - 1U;
+      uint_fast32_t cleared = *bw & mask;
+
+      nset += __builtin_popcount (cleared);
+      *bw &= ~mask;
+      if (busy)
+	{
+	  unsigned long newly = __builtin_popcount (cleared & ~*busy);
+	  *busy |= cleared;
+	  busy_counts[block_group] += newly;
+	  busy_total += newly;
+	}
+    }
+
+  return nset;
 }
 
 /* Reserve bit BIT of group BLOCK_GROUP.  rsv_map_ready must have
@@ -170,29 +240,41 @@ unreserve (unsigned long block_group, unsigned long bit)
     }
 }
 
-/* Drop the reservation of COUNT blocks starting at BLOCK, all in one
-   group.  Bits that another node's allocation already cleared are
-   skipped.  */
+/* Drop the reservation of COUNT blocks starting at BLOCK, which may
+   span block groups.  Bits that another node's allocation already
+   cleared are skipped.  */
 static void
 unreserve_blocks (block_t block, unsigned long count)
 {
-  unsigned long block_group =
-    (block - le32toh (sblock->s_first_data_block)) /
-    le32toh (sblock->s_blocks_per_group);
-  unsigned long bit =
-    (block - le32toh (sblock->s_first_data_block)) %
-    le32toh (sblock->s_blocks_per_group);
+  while (count > 0)
+    {
+      unsigned long block_group =
+	(block - le32toh (sblock->s_first_data_block)) /
+	le32toh (sblock->s_blocks_per_group);
+      unsigned long bit =
+	(block - le32toh (sblock->s_first_data_block)) %
+	le32toh (sblock->s_blocks_per_group);
+      unsigned long per_group = le32toh (sblock->s_blocks_per_group) - bit;
+      unsigned long run = count < per_group ? count : per_group;
 
-  for (; count > 0; bit++, count--)
-    unreserve (block_group, bit);
+      if (rsv_maps && rsv_maps[block_group])
+	{
+	  unsigned long cleared =
+	    count_bits_and_clear_range (bit, run, rsv_maps[block_group]);
+	  rsv_counts[block_group] -= cleared;
+	  rsv_total -= cleared;
+	}
+      block += run;
+      count -= run;
+    }
 }
 
 void
 ext2_unreserve_blocks (block_t block, unsigned long count)
 {
-  pthread_spin_lock (&global_lock);
+  pthread_mutex_lock (&global_lock);
   unreserve_blocks (block, count);
-  pthread_spin_unlock (&global_lock);
+  pthread_mutex_unlock (&global_lock);
 }
 
 /* Returns the free blocks of group BLOCK_GROUP that ext2_new_block can
@@ -235,9 +317,9 @@ search_map (unsigned long block_group, unsigned char *bh, int steal)
 void
 ext2_release_busy_blocks (block_t block, unsigned long count)
 {
-  pthread_spin_lock (&global_lock);
+  pthread_mutex_lock (&global_lock);
   if (busy_maps)
-    for (; count > 0; block++, count--)
+    while (count > 0)
       {
 	unsigned long block_group =
 	  (block - le32toh (sblock->s_first_data_block)) /
@@ -245,15 +327,20 @@ ext2_release_busy_blocks (block_t block, unsigned long count)
 	unsigned long bit =
 	  (block - le32toh (sblock->s_first_data_block)) %
 	  le32toh (sblock->s_blocks_per_group);
+	unsigned long per_group = le32toh (sblock->s_blocks_per_group) - bit;
+	unsigned long run = count < per_group ? count : per_group;
 
-	if (busy_maps[block_group]
-	    && clear_bit (bit, busy_maps[block_group]))
+	if (busy_maps[block_group])
 	  {
-	    busy_counts[block_group]--;
-	    busy_total--;
+	    unsigned long cleared =
+	      count_bits_and_clear_range (bit, run, busy_maps[block_group]);
+	    busy_counts[block_group] -= cleared;
+	    busy_total -= cleared;
 	  }
+	block += run;
+	count -= run;
       }
-  pthread_spin_unlock (&global_lock);
+  pthread_mutex_unlock (&global_lock);
 }
 
 unsigned long
@@ -261,9 +348,9 @@ ext2_free_blocks_now (void)
 {
   unsigned long free;
 
-  pthread_spin_lock (&global_lock);
+  pthread_mutex_lock (&global_lock);
   free = le32toh (sblock->s_free_blocks_count);
-  pthread_spin_unlock (&global_lock);
+  pthread_mutex_unlock (&global_lock);
   return free;
 }
 
@@ -278,7 +365,6 @@ ext2_free_blocks (block_t block, unsigned long count)
   unsigned char *bh;
   unsigned long block_group;
   unsigned long bit;
-  unsigned long i;
   struct ext2_group_desc *gdp;
   diskfs_transaction_t *txn;
 
@@ -288,14 +374,14 @@ ext2_free_blocks (block_t block, unsigned long count)
 
   txn = journal_thread_transaction ();
 
-  pthread_spin_lock (&global_lock);
+  pthread_mutex_lock (&global_lock);
 
   if (block < le32toh (sblock->s_first_data_block) ||
       (block + count) > le32toh (sblock->s_blocks_count))
     {
       ext2_error ("freeing blocks not in datazone - "
 		  "block = %u, count = %lu", block, count);
-      pthread_spin_unlock (&global_lock);
+      pthread_mutex_unlock (&global_lock);
       return;
     }
 
@@ -323,15 +409,14 @@ ext2_free_blocks (block_t block, unsigned long count)
 		      block, count);
 	}
       gdp = group_desc (block_group);
-      /* XXX TODO: The journal is called here under global_lock, a spin
-	 lock: journal_get_write_access, and journal_mark_dirty through
+      /* The journal is called here under global_lock:
+	 journal_get_write_access, and journal_mark_dirty through
 	 record_global_poke, take the journal mutex and can allocate.  The
 	 journal never takes global_lock, so this cannot deadlock, but a
-	 thread that blocks here stalls every thread spinning on
+	 thread that blocks here stalls every thread waiting on
 	 global_lock.  Reserving before the lock is not enough, since the
-	 record_global_poke calls also run under it.  Make global_lock a
-	 mutex.  The same applies in ext2_new_block, diskfs_free_node and
-	 ext2_alloc_inode.  */
+	 record_global_poke calls also run under it.  The same applies in
+	 ext2_new_block, diskfs_free_node and ext2_alloc_inode.  */
       journal_get_write_access (txn, le32toh (gdp->bg_block_bitmap));
       journal_get_write_access (txn, boffs_block (bptr_offs (gdp)));
       bh = disk_cache_block_ref (le32toh (gdp->bg_block_bitmap));
@@ -351,20 +436,22 @@ ext2_free_blocks (block_t block, unsigned long count)
 	ext2_warning ("no memory to keep freed blocks busy; leaving "
 		      "blocks %u[%lu] allocated", block, gcount);
       else
-	for (i = 0; i < gcount; i++)
-	  {
-	    if (!clear_bit (bit + i, bh))
-	      ext2_warning ("bit already cleared for block %lu", block + i);
-	    else
-	      {
-		gdp->bg_free_blocks_count =
-		  htole16 (le16toh (gdp->bg_free_blocks_count) + 1);
-		sblock->s_free_blocks_count =
-		  htole32 (le32toh (sblock->s_free_blocks_count) + 1);
-		if (hold)
-		  mark_busy (block_group, bit + i);
-	      }
-	  }
+	{
+	  /* Word-parallel clear: one pass over the range, then a
+	     single counter update.  Only warn (once) if the range was
+	     not fully set, matching the old per-bit warning's cases
+	     without a warning per block. */
+	  unsigned long cleared =
+	    clear_range_and_mark_busy (block_group, bit, gcount, bh, hold);
+	  if (cleared != gcount)
+	    ext2_warning ("some blocks already free in block %u[%lu] "
+			  "(%lu of %lu were allocated)",
+			  block, gcount, cleared, gcount);
+	  gdp->bg_free_blocks_count =
+	    htole16 (le16toh (gdp->bg_free_blocks_count) + cleared);
+	  sblock->s_free_blocks_count =
+	    htole32 (le32toh (sblock->s_free_blocks_count) + cleared);
+	}
 
       record_global_poke (bh);
       disk_cache_block_ref_ptr (gdp);
@@ -376,7 +463,7 @@ ext2_free_blocks (block_t block, unsigned long count)
 
   sblock_dirty = 1;
 
-  pthread_spin_unlock (&global_lock);
+  pthread_mutex_unlock (&global_lock);
 
   alloc_sync (0);
 }
@@ -414,7 +501,7 @@ ext2_new_block (block_t goal,
   static int goal_hits = 0, goal_attempts = 0;
 #endif
 
-  pthread_spin_lock (&global_lock);
+  pthread_mutex_lock (&global_lock);
 
 #ifdef XXX /* Auth check to use reserved blocks  */
   if (le32toh (sblock->s_free_blocks_count) <= le32toh (sblock->s_r_blocks_count) &&
@@ -422,7 +509,7 @@ ext2_new_block (block_t goal,
        (sb->u.ext2_sb.s_resgid == 0 ||
 	!in_group_p (sb->u.ext2_sb.s_resgid))))
     {
-      pthread_spin_unlock (&global_lock);
+      pthread_mutex_unlock (&global_lock);
       return 0;
     }
 #endif
@@ -569,7 +656,7 @@ repeat:
     {
       unsigned long busy = busy_total;
 
-      pthread_spin_unlock (&global_lock);
+      pthread_mutex_unlock (&global_lock);
       /* The free space can be busy until the transaction committing now
 	 finishes.
 
@@ -584,7 +671,7 @@ repeat:
 	 next commit.  */
       if (busy > 0 && journal_wait_freed_blocks (txn))
 	{
-	  pthread_spin_lock (&global_lock);
+	  pthread_mutex_lock (&global_lock);
 	  goto repeat;
 	}
       return 0;
@@ -603,7 +690,7 @@ repeat:
     {
       disk_cache_block_deref (bh);
       ext2_error ("free blocks count corrupted for block group %d", i);
-      pthread_spin_unlock (&global_lock);
+      pthread_mutex_unlock (&global_lock);
       return 0;
     }
 
@@ -618,7 +705,7 @@ search_back:
 
 got_block:
   assert_backtrace (bh != NULL);
-  /* XXX TODO: Called under global_lock; see ext2_free_blocks.  */
+  /* Called under global_lock; see ext2_free_blocks.  */
   journal_get_write_access (txn, le32toh (gdp->bg_block_bitmap));
   journal_get_write_access (txn, boffs_block (bptr_offs (gdp)));
 
@@ -697,7 +784,7 @@ got_block:
 
  sync_out:
   assert_backtrace (bh == NULL);
-  pthread_spin_unlock (&global_lock);
+  pthread_mutex_unlock (&global_lock);
   alloc_sync (0);
 
   /* Trap trying to allocate superblock, block group descriptor table, or beyond the end */
@@ -716,7 +803,7 @@ ext2_count_free_blocks (void)
   struct ext2_group_desc *gdp;
   int i;
 
-  pthread_spin_lock (&global_lock);
+  pthread_mutex_lock (&global_lock);
 
   desc_count = 0;
   bitmap_count = 0;
@@ -736,7 +823,7 @@ ext2_count_free_blocks (void)
   printf ("ext2_count_free_blocks: stored = %u, computed = %lu, %lu",
 	  le32toh (sblock->s_free_blocks_count),
 	  desc_count, bitmap_count);
-  pthread_spin_unlock (&global_lock);
+  pthread_mutex_unlock (&global_lock);
   return bitmap_count;
 #else
   return le32toh (sblock->s_free_blocks_count);
@@ -759,7 +846,7 @@ ext2_check_blocks_bitmap (void)
   struct ext2_group_desc *gdp;
   int i, j;
 
-  pthread_spin_lock (&global_lock);
+  pthread_mutex_lock (&global_lock);
 
   bitmap_count = 0;
   gdp = NULL;
@@ -825,5 +912,5 @@ ext2_check_blocks_bitmap (void)
     ext2_error ("wrong free blocks count in super block,"
 		" stored = %lu, counted = %lu",
 		(unsigned long) le32toh (sblock->s_free_blocks_count), bitmap_count);
-  pthread_spin_unlock (&global_lock);
+  pthread_mutex_unlock (&global_lock);
 }

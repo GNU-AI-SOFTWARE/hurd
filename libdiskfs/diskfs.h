@@ -599,6 +599,14 @@ void diskfs_journal_shutdown (void);
    definition returns 0.  */
 int diskfs_journal_should_retry_alloc (int *retries);
 
+/* Give up a directory block reserved for an edit that
+   faulted before hand-over to the journal (see
+   diskfs_catch_hard in priv.h).  The default does
+   nothing; a journaling filesystem releases the calling
+   thread's outstanding reservation, if any.  Called only
+   on the caught-fault path, with no journal lock held.  */
+void diskfs_journal_abandon_dirblock (void);
+
 /* Orphan Inode List hooks.
    These are called by libdiskfs when a file is unlinked (nlink drops to
    0) but still held open, and when the inode is finally freed.
@@ -613,6 +621,17 @@ void diskfs_orphan_add (struct node *np);
    to be permanently freed in diskfs_drop_node.  NP must be locked. */
 void diskfs_orphan_del (struct node *np);
 
+/* Free every inode whose link count has dropped to zero but
+   which is still held open, truncating and freeing it on disk.
+   Called by diskfs_S_startup_dosync with protid RPCs inhibited,
+   before the final sync: a deleted-but-open inode left as is reaches
+   the disk with nlink==0, dtime==0 and its bitmap bit still set,
+   which e2fsck reports as a zero-dtime deleted inode.  The default
+   implementation does nothing; filesystems that can free inodes
+   themselves (ext2fs) override it.  Must not drop the node
+   structures: holders keep their references until the halt. */
+void diskfs_shutdown_free_deleted (void);
+
 /* The user must define this function.  Sync the info in NP->dn_stat
    and any associated format-specific information to disk.  If WAIT is true,
    then return only after the physicial media has been completely updated. */
@@ -621,8 +640,21 @@ void diskfs_write_disknode (struct node *np, int wait);
 /* The user must define this function.  Sync the file contents and all
    associated meta data of file NP to disk (generally this will involve
    calling diskfs_node_update for much of the metadata).  If WAIT is true,
-   then return only after the physical media has been completely updated.  */
+   then return only after the physical media has been completely updated.
+   The return type stays void for ABI compatibility with existing
+   filesystems: a filesystem that can report writeback failures
+   defines diskfs_file_update_error instead (below), and this
+   function remains its compatibility shim ignoring the error. */
 void diskfs_file_update (struct node *np, int wait);
+
+/* Error-returning form of diskfs_file_update, for filesystems that
+   capture pager/pokel sync errors.  The library provides a weak
+   default that calls diskfs_file_update and returns 0, so
+   filesystems defining only the void form keep linking and keep
+   their old (error-discarding) behavior; filesystems defining
+   this strong form get their writeback errors propagated to
+   sync callers.  Returns the first writeback error, or 0. */
+error_t diskfs_file_update_error (struct node *np, int wait);
 
 /* The user must define this function unless she wants to use the node
    cache.  See the section `Node cache' below.  For each active node, call
@@ -633,8 +665,9 @@ error_t diskfs_node_iterate (error_t (*fun)(struct node *));
 
 /* The user must define this function.  Sync all the pagers and any
    data belonging on disk except for the hypermetadata.  If WAIT is true,
-   then return only after the physical media has been completely updated. */
-void diskfs_sync_everything (int wait);
+   then return only after the physical media has been completely updated.
+   Returns the first writeback error seen, or 0. */
+error_t diskfs_sync_everything (int wait);
 
 /* Shutdown all pagers; this is done when the filesystem is exiting and is
    irreversable.  */
@@ -875,6 +908,16 @@ diskfs_disknode_node (struct disknode *disknode)
 
 /* The library also exports the following functions; they are not generally
    useful unless you are redefining other functions the library provides. */
+
+/* Validate that NAME identifies a single directory entry.  Trailing slashes
+   are accepted, but empty names, names containing a slash, and the special
+   names "." and ".." are rejected with EINVAL.  */
+error_t diskfs_validate_name (const char *name);
+
+/* Return true if NAME, ignoring trailing slashes, is the special name "."
+   or "..".  Callers which create or link a new entry use this to report
+   EEXIST, since those entries always exist.  */
+int diskfs_name_is_dot_or_dotdot (const char *name);
 
 /* Lookup in directory DP (which is locked) the name NAME.  TYPE will
    either be LOOKUP, CREATE, RENAME, or REMOVE.  CRED identifies the

@@ -416,6 +416,11 @@ bpf_validate(bpf_insn_t f, int bytes, bpf_insn_t *match)
 			int from = i + 1;
 
 			if (BPF_OP(p->code) == BPF_JA) {
+				/*
+				 * K is signed.  A negative one jumps
+				 * backwards, and the filter may then
+				 * never return.
+				 */
 				if (p->k < 0 || p->k >= len - from)
 					return 0;
 			}
@@ -634,6 +639,11 @@ net_set_filter(if_filter_list_t *ifp, mach_port_t rcv_port, int priority,
 	io_return_t           rval;
 	boolean_t         in, out;
 
+	/*
+	 * A null receive port marks the header of a hash table in the
+	 * filter list (see `indication of dummy' below), so an entry for a
+	 * caller's null or dead port would later be read as such a header.
+	 */
 	if (!MACH_PORT_VALID (rcv_port))
 		return (D_INVALID_OPERATION);
 

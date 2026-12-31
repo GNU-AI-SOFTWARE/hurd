@@ -260,15 +260,18 @@ diskfs_check_lookup_cache (struct node *dir, const char *name)
 	  struct node *np;
 	  error_t err;
 
+	  /* Node locks are taken parent before child, so a child is locked
+	     while DIR stays locked.  Its parent, named by "..", comes before
+	     DIR in that order: DIR has to be dropped around it.  */
 	  if (lookup_parent)
 	    {
 	      pthread_mutex_unlock (&dir->lock);
 	      err = diskfs_cached_lookup (id, &np);
 	      pthread_mutex_lock (&dir->lock);
+	      if (err)
+		return 0;
 
-	      /* In the window where DP was unlocked, we might
-		 have lost.  So check the cache again, and see
-		 if it's still there; if so, then we win. */
+	      /* DIR was unlocked: check that the cache still says the same. */
 	      pthread_mutex_lock (&cache_lock);
 	      found = lookup (dir->cache_id, name, key, &bucket, &i);
 	      if (! found

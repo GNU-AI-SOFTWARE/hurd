@@ -41,15 +41,14 @@ _pager_S_memory_object_data_request (struct pager *p,
   /* Acquire the right to meddle with the pagemap */
   pthread_mutex_lock (&p->interlock);
 
-  /* sanity checks -- we don't do multi-page requests yet.  */
-  if (control != p->memobjcntl)
-    {
-      printf ("incg data request: wrong control port\n");
-      goto release_out;
-    }
+  /* Stale request for a dead incarnation (takeover, see
+     data-return.c): drop silently.  */
+  if (p->pager_state != NORMAL || control != p->memobjcntl)
+    goto release_out;
   if (length != __vm_page_size)
     {
-      printf ("incg data request: bad length size %lu\n", (unsigned long)length);
+      printf ("incg data request: bad length size %lu\n",
+		(unsigned long)length);
       goto release_out;
     }
   if (offset % __vm_page_size)
@@ -60,13 +59,6 @@ _pager_S_memory_object_data_request (struct pager *p,
 
   _pager_block_termination (p);	/* prevent termination until
 				   mark_object_error is done */
-
-  if (p->pager_state != NORMAL)
-    {
-      printf ("pager in wrong state for read\n");
-      goto allow_release_out;
-    }
-
   err = _pager_pagemap_resize (p, offset + length);
   if (err)
     goto allow_release_out;	/* Can't do much about the actual error.  */
@@ -114,7 +106,8 @@ _pager_S_memory_object_data_request (struct pager *p,
   if (err)
     goto error_read;
 
-  memory_object_data_supply (p->memobjcntl, offset, page, length, 1,
+  /* Validated control, not a fresh memobjcntl read.  */
+  memory_object_data_supply (control, offset, page, length, 1,
 			     write_lock ? VM_PROT_WRITE : VM_PROT_NONE,
 			     p->notify_on_evict ? 1 : 0,
 			     MACH_PORT_NULL);
@@ -125,11 +118,13 @@ _pager_S_memory_object_data_request (struct pager *p,
   return 0;
 
  error_read:
-  /* Record the error before the kernel reports it to the faulting thread.  */
+  /* Record the error before the kernel reports it: a thread of this
+     task that faulted on the page, in pager_memcpy, looks it up as soon
+     as the kernel resumes it.  */
   pthread_mutex_lock (&p->interlock);
   _pager_mark_object_error (p, offset, length, EIO);
   pthread_mutex_unlock (&p->interlock);
-  memory_object_data_error (p->memobjcntl, offset, length, EIO);
+  memory_object_data_error (control, offset, length, EIO);
  allow_term_out:
   pthread_mutex_lock (&p->interlock);
   _pager_allow_termination (p);

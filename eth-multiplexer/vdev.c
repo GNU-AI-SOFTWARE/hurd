@@ -91,6 +91,33 @@ lookup_dev_by_name (const char *name)
   return vdev;
 }
 
+/* Return whether a virtual device owns ETH_ADDR.  Used to keep
+   locally-addressed frames off the upstream link (see
+   ds_device_write in device_impl.c).  Returning a boolean rather
+   than a device pointer avoids exposing the list-node lifetime
+   rules of lookup_dev_by_name: the caller must not dereference
+   the result after the lock is dropped, because a device can be
+   destroyed when its last port goes away.  The comparison runs
+   under dev_list_lock, so it sees a coherent if_address even
+   though vdev_setstat (NET_ADDRESS) can rewrite it.  */
+int
+lookup_dev_by_addr (const unsigned char *eth_addr)
+{
+  struct vether_device *vdev;
+  int found = 0;
+  pthread_mutex_lock (&dev_list_lock);
+  for (vdev = dev_head; vdev; vdev = vdev->next)
+    {
+      if (memcmp (vdev->if_address, eth_addr, ETH_ALEN) == 0)
+	{
+	  found = 1;
+	  break;
+	}
+    }
+  pthread_mutex_unlock (&dev_list_lock);
+  return found;
+}
+
 int
 foreach_dev_do (int (func) (struct vether_device *))
 {
@@ -299,6 +326,10 @@ deliver_msg(struct net_rcv_msg *msg, struct vether_device *vdev)
       if (ret_count)
 	{
 	  debug ("before delivering the packet\n");
+	  /* A send that timed out comes back with the header the kernel
+	     made of it, where the destination is a right to be moved.
+	     Ask for a copy again for every destination.  */
+	  msg->msg_hdr.msgh_bits = MACH_MSGH_BITS (MACH_MSG_TYPE_COPY_SEND, 0);
 	  msg->msg_hdr.msgh_remote_port = dest;
 	  err = mach_msg ((mach_msg_header_t *)msg,
 			  MACH_SEND_MSG|MACH_SEND_TIMEOUT,
@@ -306,8 +337,15 @@ deliver_msg(struct net_rcv_msg *msg, struct vether_device *vdev)
 			  0, MACH_PORT_NULL);
 	  if (err != MACH_MSG_SUCCESS)
 	    {
-	      mach_port_deallocate(mach_task_self (),
-				   ((mach_msg_header_t *)msg)->msgh_remote_port);
+	      /* A send that times out on a full queue hands the message
+		 back, and with it one more reference to the destination,
+		 which is released here.  A send that the kernel refuses
+		 before it takes the message (the destination is a dead
+		 name) hands nothing back: the one reference left is the
+		 filter's own, and remove_dead_filter releases it.  */
+	      if ((err & ~MACH_MSG_MASK) == MACH_SEND_TIMED_OUT)
+		mach_port_deallocate (mach_task_self (),
+				      msg->msg_hdr.msgh_remote_port);
 	      error (0, err, "mach_msg");
 	    }
 	  debug ("after delivering the packet\n");

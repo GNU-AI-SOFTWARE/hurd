@@ -38,6 +38,17 @@ try_mkdir (struct protid *dircred,
   if (diskfs_check_readonly ())
     return EROFS;
 
+  /* "." and ".." always exist, so creating them fails with EEXIST
+     (POSIX.1-2024 mkdir).  They must be rejected before diskfs_lookup,
+     which would resolve them to the directory's own entries.  */
+  if (diskfs_name_is_dot_or_dotdot (name))
+    return EEXIST;
+
+  /* Validate before diskfs_lookup strips trailing slashes in place.  */
+  error = diskfs_validate_name (name);
+  if (error)
+    return error;
+
   txn = diskfs_journal_start_transaction ();
   pthread_mutex_lock (&dnp->lock);
 
@@ -60,9 +71,12 @@ try_mkdir (struct protid *dircred,
 
   error = diskfs_create_node (dnp, name, mode, &np, dircred, ds);
 
-  diskfs_file_update (dnp, diskfs_synchronous);
+  /* Report writeback failures.  On failure the new node stays
+     linked (like a failed create elsewhere): the caller is told,
+     but there is no unlink rollback here. */
+  diskfs_note_update_error (&error, dnp, diskfs_synchronous);
   if (!error && np)
-    diskfs_file_update (np, diskfs_synchronous);
+    diskfs_note_update_error (&error, np, diskfs_synchronous);
 
   if (!error)
     diskfs_nput (np);

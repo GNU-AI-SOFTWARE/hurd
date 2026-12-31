@@ -31,14 +31,23 @@ _pager_S_memory_object_change_completed (struct pager *p,
   if (!p
       || p->port.class != _pager_class)
     {
-      printf ("Bad change completed\n");
+      /* A completion queued on a pager port that was torn down before
+         this worker ran has no pager left to wake (see pager-attr.c);
+         drop it like a message for a bogus port.  Any other failed
+         lookup or class mismatch is a real protocol error.  */
+      if (p || _pager_lookup_failure != PAGER_LOOKUP_TORN_DOWN)
+	printf ("Bad change completed\n");
       return EOPNOTSUPP;
     }
   
   pthread_mutex_lock (&p->interlock);
 
+  /* No control port in this message (see memory_object.defs), so
+     match on values plus generation.  A dead completion arriving
+     after restamp is indistinguishable; it only wakes early.  */
   for (ar = p->attribute_requests; ar; ar = ar->next)
-    if (ar->may_cache == maycache && ar->copy_strategy == strat)
+    if (ar->may_cache == maycache && ar->copy_strategy == strat
+	&& ar->generation == p->incarnation)
       {
 	if (ar->attrs_pending && !--ar->attrs_pending)
 	  pthread_cond_broadcast (&p->wakeup);

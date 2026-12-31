@@ -77,7 +77,9 @@ diskfs_S_dir_rmdir (struct protid *dircred,
   if (!S_ISDIR (np->dn_stat.st_mode))
     return done (ENOTDIR, np);
 
-  if (!diskfs_dirempty (np, dircred))
+  /* Catch dirempty faults and report an unknown directory
+     as non-empty rather than crash or remove it.  */
+  if (!diskfs_dirempty_catch (np, dircred))
     return done (ENOTEMPTY, np);
 
   /* Here we go!  */
@@ -91,9 +93,10 @@ diskfs_S_dir_rmdir (struct protid *dircred,
         diskfs_orphan_add (np);
       np->dn_set_ctime = 1;
       diskfs_clear_directory (np, dnp, dircred);
-      diskfs_file_update (np, diskfs_synchronous);
+      if (!error)
+	error = diskfs_file_update_error (np, diskfs_synchronous);
     }
-  diskfs_file_update (dnp, diskfs_synchronous);
+  diskfs_note_update_error (&error, dnp, diskfs_synchronous);
 
   return done (error, np);
 }

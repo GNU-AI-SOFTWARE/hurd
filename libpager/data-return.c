@@ -24,16 +24,32 @@
 /* Whether the write this thread is doing leaves the pages resident.  */
 static __thread int write_keeps_page;
 
+/* Release a received data buffer that this handler owns.  The demuxer
+   no longer destroys OOL memory because pages resupplied with
+   memory_object_data_supply are transferred individually, so callers
+   must use this only before any page of the buffer has been supplied
+   or individually munmapped.  OOL buffers are page mappings; round up
+   in case a descriptor's length is not page aligned.  */
+static void
+release_data_mapping (pointer_t data, vm_size_t length)
+{
+  if (data != 0 && length != 0)
+    {
+      vm_size_t rounded = (length + __vm_page_size - 1)
+	& ~(__vm_page_size - 1);
+      munmap ((void *) data, rounded);
+    }
+}
+
 int
 pager_write_keeps_page (void)
 {
   return write_keeps_page;
 }
 
-/* Worker function used by _pager_S_memory_object_data_return
-   and _pager_S_memory_object_data_initialize.  All args are
-   as for _pager_S_memory_object_data_return; the additional
-   INITIALIZING arg identifies which function is calling us. */
+/* Worker function used by _pager_S_memory_object_data_return.  Its
+   arguments match that handler; INITIALIZING is left from the
+   historical data_initialize path, which libpager no longer has.  */
 kern_return_t
 _pager_do_write_request (struct pager *p,
 			 mach_port_t control,
@@ -56,34 +72,39 @@ _pager_do_write_request (struct pager *p,
 
   if (!p
       || p->port.class != _pager_class)
-    return EOPNOTSUPP;
+    {
+      release_data_mapping (data, length);
+      return EOPNOTSUPP;
+    }
 
   /* Acquire the right to meddle with the pagemap */
   pthread_mutex_lock (&p->interlock);
 
-  /* sanity checks -- we don't do multi-page requests yet.  */
-  if (control != p->memobjcntl)
+  /* A return for a dead incarnation is expected after a
+     takeover (see object-terminate.c): the stored control is the
+     successor's, or there is none.  Drop silently rather than
+     writing into the successor's pagemap; by name alone a stale
+     return is indistinguishable from a bogus port, and the right
+     action is the same.  Only a bogus length/offset on the live
+     object is worth reporting.  */
+  if (p->pager_state != NORMAL || control != p->memobjcntl)
     {
-      printf ("incg data return: wrong control port\n");
+      release_data_mapping (data, length);
       goto release_out;
     }
   if (length % __vm_page_size)
     {
-      printf ("incg data return: bad length size %lu\n", (unsigned long)length);
+      printf ("incg data return: bad length size %lu\n",
+		(unsigned long)length);
+      release_data_mapping (data, length);
       goto release_out;
     }
   if (offset % __vm_page_size)
     {
       printf ("incg data return: misaligned request\n");
+      release_data_mapping (data, length);
       goto release_out;
     }
-
-  if (p->pager_state != NORMAL)
-    {
-      printf ("pager in wrong state for write\n");
-      goto release_out;
-    }
-
   npages = length / __vm_page_size;
   pagerrs = alloca (npages * sizeof (error_t));
 
@@ -206,7 +227,8 @@ _pager_do_write_request (struct pager *p,
       for (int k = 0; k < pages_done; k++)
 	pagerrs[i_page + k] = 0;
 
-      /* Per-page the remaining suffix of the run, or the whole run if unsupported.  */
+      /* Per-page the remaining suffix of the run, or the
+	 whole run if unsupported.  */
       for (int k = i_page + pages_done; k < j_page; k++)
 	  pagerrs[k] = pager_write_page (p->upi,
 					 offset + (vm_page_size * k),
@@ -227,6 +249,9 @@ _pager_do_write_request (struct pager *p,
     {
       if (omitdata & (1U << i))
 	{
+	  /* This page's data is discarded; its OOL mapping is still
+	     ours to release.  */
+	  munmap ((void *) (data + (vm_page_size * i)), vm_page_size);
 	  notified[i] = 0;
 	  continue;
 	}
@@ -246,7 +271,8 @@ _pager_do_write_request (struct pager *p,
 
       if (pm_entries[i] & PM_PAGEINWAIT)
 	{
-	  memory_object_data_supply (p->memobjcntl,
+	  /* Validated control, not p->memobjcntl (see data-request.c). */
+	  memory_object_data_supply (control,
 				     offset + (vm_page_size * i),
 				     data + (vm_page_size * i),
 				     vm_page_size, 1,
@@ -265,15 +291,64 @@ _pager_do_write_request (struct pager *p,
       pm_entries[i] &= ~(PM_PAGINGOUT | PM_PAGEINWAIT | PM_WRITEWAIT);
     }
 
+  /* Remember the first failed page inside each overlapping lock
+     request's range, so a synchronous caller (syncfs) learns that
+     its data did not reach the backing store instead of believing
+     a clean return.  That includes a request registered while the
+     write ran: it waits for this write too.  Pages are only marked
+     PM_INVALID for later readers otherwise; nothing told the syncer.
+     Only pages within
+     [lr->start, lr->end) count: the kernel may batch adjacent ranges
+     into one writeback, and a sync of one range must not inherit
+     another range's failure.  Backend errors here are raw Mach /
+     errno codes from pager_write_page(s), unlike the normalized
+     ENOSPC/EIO/EDQUOT set _pager_page_errors[] reports to readers;
+     normalize the same way so sync callers get a usable errno. */
+  for (lr = p->lock_requests; lr; lr = lr->next)
+    if (!lr->error && lr->generation == p->incarnation)
+      for (i = 0; i < npages; i++)
+	{
+	  vm_offset_t page_off = offset + i * vm_page_size;
+
+	  if (pagerrs[i] && !(omitdata & (1U << i))
+	      && page_off >= lr->start && page_off < lr->end)
+	    {
+	      switch (pagerrs[i])
+		{
+		case ENOSPC:
+		case EDQUOT:
+		  lr->error = pagerrs[i];
+		  break;
+		default:
+		  lr->error = EIO;
+		  break;
+		}
+	      break;
+	    }
+	}
+
   for (ll = lock_list; ll; ll = ll->next)
-    if (!--ll->lr->pending_writes && !ll->lr->locks_pending)
-      wakeup = 1;
+    {
+      /* Clamp at zero: an incarnation takeover may have zeroed
+	 the counters while this write was in flight (the noterm
+	 waits added to those paths should prevent it, but a
+	 negative count would strand every later waiter that
+	 coalesces onto this stale entry).  Treat <= 0 as done. */
+      if (ll->lr->pending_writes > 0)
+	ll->lr->pending_writes--;
+      if (ll->lr->pending_writes <= 0 && ll->lr->locks_pending <= 0)
+	wakeup = 1;
+    }
 
   if (wakeup)
     pthread_cond_broadcast (&p->wakeup);
 
  notify:
-  _pager_allow_termination (p);
+  /* Keep holding noterm across the notify tail: pm_entries points
+     into the pagemap, freed only after noterm drains.  Allowing
+     termination here would let a free land between this unlock
+     and the per-page error clear below.  The evict callback runs
+     unlocked, as before; noterm is released once, at the end.  */
   pthread_mutex_unlock (&p->interlock);
 
   for (i = 0; i < npages; i++)
@@ -294,6 +369,10 @@ _pager_do_write_request (struct pager *p,
 	  pthread_mutex_unlock (&p->interlock);
 	}
     }
+
+  pthread_mutex_lock (&p->interlock);
+  _pager_allow_termination (p);
+  pthread_mutex_unlock (&p->interlock);
 
   return 0;
 
